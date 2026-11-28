@@ -1,6 +1,6 @@
 import type { Register } from 'claude-code'
 
-// vigil-cameras v0.5.0: a grid of live camera tiles in a pane, with ONVIF analytics boxes.
+// vigil-cameras v0.5.2: a grid of live camera tiles in a pane, with ONVIF analytics boxes.
 // /cam                 every camera in the registry
 // /cam <id> [<id>…]    just those (one id = single tile at 1280×720)
 // /cam add <id>…       /cam rm <id>…
@@ -8,7 +8,7 @@ import type { Register } from 'claude-code'
 // /cam watch <id> person|vehicle [l,t,r,b] | off   flag the tile when the camera's analytics see one arrive
 // /cam off             stop every stream and close the pane
 // Frames: one libexec/campub.py per tile (RTSP → PyAV decode → boxes burned in → fresh POSIX shm per
-// frame; ffmpeg when PyAV is missing) → $.ui.blit. A boxes or size change goes to the publisher's
+// frame) → $.ui.blit. A boxes or size change goes to the publisher's
 // control file (its path rides on every state/stats line); the publisher applies it on the running
 // stream, or opens the new size beside the old one and hands over once it has a frame. No restarts.
 
@@ -25,7 +25,7 @@ const WORDS: Record<string, string> = { Human: 'person', Vehicle: 'vehicle' }
 let watchRev = 0 // every watch change gets a new rev; lines carrying an older one are ignored
 
 type Wake = { cls: string; rev: number; n: number; k: number; utc_ms: number } // k: wakes under this rev, from 1
-type WatchStats = { state: string; cls: string; rev: number; wakes: number; last: Wake | null }
+type WatchStats = { state: string; armed?: boolean; cls: string; rev: number; wakes: number; last: Wake | null }
 
 type Tile = {
   camera: string
@@ -86,7 +86,8 @@ function noteWake($: any, t: Tile, w: Wake | null | undefined) {
   $.ui.invalidate('ui.render')
 }
 
-// The watch part as the publisher reports it: "watching vehicle", "● vehicle 14:02:11", "watch waiting".
+// The watch part as the publisher reports it: "arming vehicle" (not yet 10 s clear: an arrival now would
+// not fire), "watching vehicle", "● vehicle 14:02:11", "watch waiting".
 function watchPart(t: Tile): { text: string; alert: boolean } | undefined {
   if (!t.watch) return undefined
   const word = WORDS[t.watch.cls] ?? t.watch.cls
@@ -94,12 +95,12 @@ function watchPart(t: Tile): { text: string; alert: boolean } | undefined {
   if (!w || w.rev !== t.watch.rev) return { text: `watch ${word} pending`, alert: false } // not acknowledged yet
   if (w.state !== 'on') return { text: `watch ${w.state}`, alert: false }
   const last = [t.wake, w.last].filter((x): x is Wake => !!x && x.rev === t.watch!.rev).sort((a, b) => b.k - a.k)[0]
-  if (!last) return { text: `watching ${word}`, alert: false }
+  if (!last) return { text: `${w.armed === false ? 'arming' : 'watching'} ${word}`, alert: false }
   return { text: `● ${word} ${new Date(last.utc_ms).toTimeString().slice(0, 8)}`, alert: true }
 }
 
 // "q6325 · live · ● vehicle 14:02:11 · boxes aligned · 3 obj · 0.5 s" — the publisher reports what it
-// actually runs (boxes off when PyAV is missing or the camera has no metadata track). The watch part
+// actually runs (boxes off when the camera has no metadata track). The watch part
 // comes right after the state so a narrow tile drops box details first. Returns the line in three runs
 // so the watch part can carry its own colour.
 function header(t: Tile, columns: number): [string, string, string, boolean] {
@@ -174,9 +175,12 @@ function control($: any, t: Tile) {
 }
 
 async function stream($: any, t: Tile) {
+  t.state = 'starting' // not a previous publisher's error
   t.ctl = undefined // a new publisher announces its own file
   t.stats = undefined // and counts its own wakes from 1: nothing of the last one's may outrank them
   t.wake = undefined
+  $.ui.invalidate('ui.render')
+  status($, true)
   const proc = $.process.spawn({
     argv: [
       'python3',
@@ -218,8 +222,9 @@ async function stream($: any, t: Tile) {
           else t.blits++
           status($)
         } else if (msg.state) {
-          t.state = msg.state
+          if (!(msg.state === 'stopped' && t.state === 'error')) t.state = msg.state // keep the reason a publisher gave up
           if (msg.error) $.ui.log(`campub ${t.camera}: ${msg.error}`, { to: 'debug' })
+          if (msg.state === 'error') $.ui.toast(`${t.camera}: ${msg.error ?? 'error'}`)
           $.ui.invalidate('ui.render')
           status($, true)
         } else if (msg.stats) {
@@ -240,7 +245,7 @@ async function stream($: any, t: Tile) {
     if (t.child === proc) t.child = undefined
     t.running = undefined
     t.ctl = undefined
-    t.state = 'off'
+    if (t.stop || t.state !== 'error') t.state = 'off'
     $.ui.invalidate('ui.render')
     status($, true)
   }

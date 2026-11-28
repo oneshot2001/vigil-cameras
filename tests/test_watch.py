@@ -308,5 +308,64 @@ class Control(unittest.TestCase):
             self.assertEqual((changed, want.v, want.watch), (False, ("live", 640, 360), None), w)
 
 
+class ReviewFixes(NoHold):
+    """v0.5.2: fixes from the 2026-11-28 adversary review (one hostile or broken camera packet)."""
+    def feed_seq(self, w, seq, c):
+        wakes = []
+        for dt, *objs in seq:
+            mono, utc = c.step(dt)
+            wakes += split(w.feed(doc(utc, *objs), mono))[1]
+        return wakes
+
+    def test_infinite_box_dropped(self):
+        xml = ('<tt:MetadataStream xmlns:tt="http://www.onvif.org/ver10/schema"><tt:VideoAnalytics>'
+               '<tt:Frame UtcTime="2026-11-28T12:00:00.000Z"><tt:Transformation><tt:Scale x="1e308" y="1"/></tt:Transformation>'
+               '<tt:Object ObjectId="1"><tt:Appearance><tt:Shape><tt:BoundingBox left="-1e308" top="0.5" right="1e308" bottom="-0.5"/>'
+               '</tt:Shape><tt:Class><tt:Type>Human</tt:Type></tt:Class></tt:Appearance></tt:Object>'
+               '<tt:Object ObjectId="2"><tt:Appearance><tt:Shape><tt:BoundingBox left="-0.1" top="0.5" right="0.1" bottom="-0.5"/>'
+               '</tt:Shape><tt:Class><tt:Type>Human</tt:Type></tt:Class></tt:Appearance></tt:Object>'
+               '</tt:Frame></tt:VideoAnalytics></tt:MetadataStream>')
+        (_, _, objs), = campub.parse_metadata(xml.encode())
+        self.assertEqual(len(objs), 1)            # the finite one survives, scaled
+        self.assertTrue(all(map(campub.math.isfinite, objs[0][:4])))
+
+    def test_infinite_box_survivor_draws(self):
+        xml = ('<tt:MetadataStream xmlns:tt="http://www.onvif.org/ver10/schema"><tt:VideoAnalytics>'
+               '<tt:Frame UtcTime="2026-11-28T12:00:00.000Z"><tt:Transformation><tt:Scale x="1e308" y="1"/></tt:Transformation>'
+               '<tt:Object ObjectId="2"><tt:Appearance><tt:Shape><tt:BoundingBox left="-0.1" top="0.5" right="0.1" bottom="-0.5"/>'
+               '</tt:Shape><tt:Class><tt:Type>Human</tt:Type></tt:Class></tt:Appearance></tt:Object>'
+               '</tt:Frame></tt:VideoAnalytics></tt:MetadataStream>')
+        (_, _, objs), = campub.parse_metadata(xml.encode())
+        frame = bytearray(64 * 36 * 3)
+        campub.burn(frame, 64, 36, (0, 0, 64, 36), objs)   # ±1e307 is finite but overflows round() unless clipped first
+        self.assertTrue(any(frame))
+
+    def test_armed_only_after_rearm(self):
+        w, c = watch("Human"), Clock()
+        self.feed_seq(w, [(0.1,)], c)
+        self.assertFalse(w.stats(True, c.mono)["armed"])
+        self.feed_seq(w, [(1.0,)] * int(R), c)
+        self.assertTrue(w.stats(True, c.mono)["armed"])
+        self.feed_seq(w, [(0.1, PERSON)], c)
+        self.assertFalse(w.stats(True, c.mono)["armed"])      # occupied: the next arrival needs 10 s clear first
+
+    def test_not_armed_after_silence_before_tick(self):
+        w, c = watch("Human"), Clock()
+        self.feed_seq(w, [(0.1,)] + [(1.0,)] * int(R + 1), c)
+        self.assertTrue(w.stats(True, c.mono)["armed"])
+        st = w.stats(True, c.mono + R + 0.05)              # metadata silent past REARM_S, tick not yet run
+        self.assertEqual((st["state"], st["armed"]), ("waiting", False))
+
+
+class ArmedDuringHold(unittest.TestCase):
+    def test_vehicle_hold_counts_as_armed(self):
+        w, c = watch("Vehicle"), Clock()
+        for dt, *objs in [(0.1,)] + [(1.0,)] * int(R) + [(0.1, CAR), (0.45, CAR)]:
+            mono, utc = c.step(dt)
+            w.feed(doc(utc, *objs), mono)
+        self.assertIsNotNone(w.arrival)                       # 0.55 s into a qualifying arrival, before the 1 s hold
+        self.assertTrue(w.stats(True, c.mono)["armed"])
+
+
 if __name__ == "__main__":
     unittest.main()

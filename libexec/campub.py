@@ -26,15 +26,12 @@ change is an `edge` line, so any rearm time can be replayed offline. One watch s
 publisher, fed only by the owner stream; it starts from no baseline on every connection,
 promotion and watch change, so setting a watch never fires by itself.
 
-Two decoders:
-  PyAV present     this process speaks RTSP itself (TCP interleaved, MD5 digest), depacketizes
-                   H.264, decodes with PyAV (libavcodec in-process) so every frame keeps its
-                   camera capture time (RTP 0xABAC header extension), and draws the ONVIF
-                   analytics boxes whose tt:Frame UtcTime equals that capture time (aligned)
-                   or the newest ones (live), or none (off). All three modes run on one stream.
-  PyAV missing     ffmpeg decodes the RTSP stream (v0.2). The password reaches ffmpeg
-                   through a 0600 concat list file, never argv. Boxes are off and the tile
-                   says so. Needs `pip3 install av` for boxes.
+Decoding: this process speaks RTSP itself (TCP interleaved, MD5 digest, never Basic), depacketizes
+H.264, decodes with PyAV (libavcodec in-process, required) so every frame keeps its camera capture
+time (RTP 0xABAC header extension), and draws the ONVIF analytics boxes whose tt:Frame UtcTime
+equals that capture time (aligned) or the newest ones (live), or none (off). All three modes run on
+one stream. (v0.2-v0.5.1 fell back to ffmpeg without PyAV; removed in v0.5.2 because ffmpeg answers
+a Basic challenge with the password in clear.)
 Credentials: cameras.json names a cred key; the password is fetched here by running
 $VIGIL_CRED_CMD with the key appended (default `~/.claude/bin/cred get`; e.g. the macOS
 keychain: `security find-generic-password -w -s`) and reading its stdout.
@@ -71,7 +68,6 @@ from urllib.parse import quote, urljoin, urlsplit
 
 REGISTRY = os.environ.get("VIGIL_CAMERAS_JSON", os.path.expanduser("~/Projects/onvif-mcp/cameras.json"))
 CRED_CMD = os.environ.get("VIGIL_CRED_CMD", "~/.claude/bin/cred get")   # parsed in password(), inside the error handler
-FFMPEG = os.environ.get("VIGIL_FFMPEG", os.path.expanduser("~/.local/bin/ffmpeg"))
 CONNECT_S = 15.0 # first frame: RTSP setup + encoder spin-up measured at 4.5-5.8 s on the Q6358 (2026-10-23)
 STALL_S = 5.0    # no frame for this long once live -> restart
 STALE_S = 0.2    # an unread object older than this was never going to be read (blit denied) -> replace it
@@ -203,13 +199,6 @@ def password(cam, stopping=stopping):
         if s not in SECRETS:
             SECRETS.append(s)
     return pw
-
-
-def rtsp_url(cam, w, h, fps, stopping=stopping):
-    host = urlsplit(cam["base"]).hostname
-    pw = password(cam, stopping)
-    user_q, pw_q = quote(cam["user"], safe=""), quote(pw, safe="")
-    return f"rtsp://{user_q}:{pw_q}@{host}/axis-media/media.amp?videocodec=h264&resolution={w}x{h}&fps={fps}"
 
 
 class Want:
@@ -373,9 +362,9 @@ class Stream(threading.Thread):
     Publisher's owner it keeps its newest frame in `ready` (None whenever it is not connected)
     and reports its state as `swap` lines; as owner it publishes and reports normally."""
 
-    def __init__(self, a, cam, want, pub, w, h, tmp):
+    def __init__(self, a, cam, want, pub, w, h):
         super().__init__(daemon=True)
-        self.a, self.cam, self.want, self.pub, self.w, self.h, self.tmp = a, cam, want, pub, w, h, tmp
+        self.a, self.cam, self.want, self.pub, self.w, self.h = a, cam, want, pub, w, h
         self.stop_flag = False
         self.ready = None
         self.stats_due = False   # set by main at promotion: report at once, not at the next second
@@ -421,123 +410,11 @@ class Stream(threading.Thread):
     def run(self):
         try:
             self.body()
-        except Exception as e:   # cred failure, bad registry entry, ffmpeg missing: main reports it
+        except Exception as e:   # cred failure, bad registry entry: main reports it
             self.error = redact(f"{type(e).__name__}: {e}")
         finally:
             self.clear_ready()
             self.done = True
-
-
-# ---------------------------------------------------------------- ffmpeg path (PyAV missing)
-
-def spawn_ffmpeg(url_file, w, h):
-    argv = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,rtsp,tcp,udp,rtp",
-            "-flags", "low_delay",   # disables frame threading, which held N decoded frames back (~1 s at 15 fps); slice threads stay, codec-required B-frame reordering remains
-            "-i", url_file,
-            "-vf", f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:-1:-1",
-            "-fps_mode", "passthrough",   # the camera paces at `fps`; an fps filter added ~1.1 s of start latency and 34 dup frames
-            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
-    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
-def read_frames(proc, size, latest, got_frame):
-    """Reads whole frames from this process's stdout until it closes."""
-    while True:
-        buf = bytearray(size)
-        view = memoryview(buf)
-        n = 0
-        while n < size:
-            k = proc.stdout.readinto(view[n:])
-            if not k:
-                return
-            n += k
-        latest[0] = bytes(buf)
-        got_frame.set()
-
-
-def read_errors(proc, errors):
-    for line in proc.stderr:
-        errors.append(redact(line.decode("utf-8", "replace").rstrip()))
-
-
-class FfmpegStream(Stream):
-    def body(self):
-        a, cam, w, h = self.a, self.cam, self.w, self.h
-        url_file = os.path.join(self.tmp, f"in-{secrets.token_hex(3)}.txt")
-        size = w * h * 3
-        attempt = 0
-        proc = None
-        try:
-            while not self.stopping():
-                self.clear_ready()
-                url = rtsp_url(cam, w, h, a.fps, self.stopping)
-                if self.stopping():
-                    break
-                fd = os.open(url_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(f"file '{url}'\noption rtsp_transport tcp\noption fflags nobuffer\n")
-                del url
-                self.say(state="connecting", attempt=attempt)
-                if self.stopping():
-                    break
-                proc = spawn_ffmpeg(url_file, w, h)
-
-                latest = [None]
-                got_frame = threading.Event()
-                errors = deque(maxlen=5)
-                rt = threading.Thread(target=read_frames, args=(proc, size, latest, got_frame), daemon=True)
-                et = threading.Thread(target=read_errors, args=(proc, errors), daemon=True)
-                rt.start()
-                et.start()
-
-                last = time.monotonic()
-                live = False
-                stats_at = last + STATS_S
-                while not self.stopping():
-                    if got_frame.wait(0.25):
-                        got_frame.clear()
-                        self.sink(latest[0])
-                        last = time.monotonic()
-                        if not live:
-                            live = True
-                            attempt = 0
-                            try:
-                                os.unlink(url_file)   # ffmpeg has it open; the password leaves the disk
-                            except FileNotFoundError:
-                                pass
-                            self.say(state="live")
-                    if proc.poll() is not None:
-                        break
-                    now = time.monotonic()
-                    limit = STALL_S if live else CONNECT_S
-                    if now - last > limit:
-                        errors.append(f"no frame for {limit:.0f}s")
-                        break
-                    if live and (now >= stats_at or self.stats_due):
-                        stats_at = now + STATS_S
-                        self.stats_due = False
-                        self.say(watch=False, stats={"boxes": "off", "objects": 0, "box_age_ms": None, "size": f"{w}x{h}",
-                                        "note": "PyAV not installed (pip3 install av); boxes off"})
-                proc.kill()
-                proc.wait()
-                rt.join(2)        # its pipe closed with the process; never let it read the next one's bytes
-                et.join(2)
-                self.clear_ready()
-                if self.stopping():
-                    break
-                delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
-                attempt += 1
-                self.say(state="reconnecting", attempt=attempt, delay=delay, error=redact("; ".join(errors)))
-                pause(delay, self.stopping)
-        finally:
-            if proc is not None and proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            try:
-                os.unlink(url_file)
-            except FileNotFoundError:
-                pass
 
 
 # ---------------------------------------------------------------- RTSP + PyAV path
@@ -861,7 +738,10 @@ def parse_metadata(doc):
             l, t_, r, b = (_f(bb.get(k), None) for k in ("left", "top", "right", "bottom"))
             if None in (l, t_, r, b):
                 continue
-            objs.append((l * sx + tx, t_ * sy + ty, r * sx + tx, b * sy + ty, (cls.text or "").strip() if cls is not None else ""))
+            box = (l * sx + tx, t_ * sy + ty, r * sx + tx, b * sy + ty)
+            if not all(map(math.isfinite, box)):
+                continue   # finite parts can multiply out to ±inf (1e308 × 1e308): not a box
+            objs.append((*box, (cls.text or "").strip() if cls is not None else ""))
         out.append((fr.get("Source", ""), utc, objs))
     return out
 
@@ -872,6 +752,7 @@ def burn(frame, w, h, box, boxes):
     ox, oy, cw, ch = box
     xmax, ymax = ox + cw - 1, oy + ch - 1
     for l, t, r, b, cls in boxes:
+        l, t, r, b = (max(-1.0, min(1.0, v)) for v in (l, t, r, b))   # off-picture parts clip to the edge; a huge finite value would overflow round()
         colour = bytes(COLOURS.get(cls, (255, 255, 255)))
         xs = sorted((ox + (l + 1) / 2 * cw, ox + (r + 1) / 2 * cw))
         ys = sorted((oy + (1 - t) / 2 * ch, oy + (1 - b) / 2 * ch))
@@ -1094,16 +975,19 @@ class Watch:
                 events.append(self._edge("clear", mono, u))
         return events
 
-    def stats(self, available):
+    def stats(self, available, mono=None):
         if self.spec is None:
             return None
+        mono = time.monotonic() if mono is None else mono
+        silent = self.last_doc is not None and mono - self.last_doc > REARM_S   # tick() has not run yet: the next arrival is only a baseline
         if not available:
             state = "unavailable"
-        elif self.state == "unknown":
+        elif self.state == "unknown" or silent:
             state = "waiting"
         else:
             state = "on"
-        return {"state": state, "cls": self.spec["cls"], "rev": self.spec["rev"], "wakes": self.n, "last": self.last}
+        armed = not silent and (self.arrival is not None or (self.state == "clear" and self.clear_since is not None and mono - self.clear_since >= REARM_S))
+        return {"state": state, "armed": armed, "cls": self.spec["cls"], "rev": self.spec["rev"], "wakes": self.n, "last": self.last}
 
 
 def sdp_tracks(sdp, base):
@@ -1333,11 +1217,10 @@ def main():
         try:
             import av
         except ImportError:
-            av = None
-            emit(tile=a.tile, camera=a.camera, ctl=CTL, stats={"boxes": "off", "note": "PyAV not installed (pip3 install av); boxes off"})
+            raise RuntimeError("PyAV not installed (pip3 install av)") from None
 
         def make(sw, sh):
-            t = RtspStream(a, cam, want, pub, sw, sh, tmp, av=av) if av is not None else FfmpegStream(a, cam, want, pub, sw, sh, tmp)
+            t = RtspStream(a, cam, want, pub, sw, sh, av=av)
             threads.append(t)
             return t
 
@@ -1395,7 +1278,7 @@ def main():
                 os.unlink(os.path.join(tmp, name))
             os.rmdir(tmp)
         except OSError:
-            pass   # a thread still in password() past the join bound may touch the dir; the OS reaps the rest
+            pass   # the OS reaps the rest
         emit(tile=a.tile, camera=a.camera, state="stopped")
 
 
