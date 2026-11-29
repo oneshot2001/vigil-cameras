@@ -356,6 +356,88 @@ class ReviewFixes(NoHold):
         st = w.stats(True, c.mono + R + 0.05)              # metadata silent past REARM_S, tick not yet run
         self.assertEqual((st["state"], st["armed"]), ("waiting", False))
 
+    def test_unavailable_never_armed(self):
+        w, c = watch("Human"), Clock()
+        self.feed_seq(w, [(0.1,)] + [(1.0,)] * int(R + 1), c)
+        self.assertFalse(w.stats(False, c.mono)["armed"])
+
+
+class NeonFixes(unittest.TestCase):
+    """v0.5.3: from a Gemini 4 Neon review of v0.5.2."""
+    NS = 'xmlns:tt="http://www.onvif.org/ver10/schema"'
+    OB = '<tt:Object><tt:Appearance><tt:Shape><tt:BoundingBox left="-0.1" top="0.1" right="0.1" bottom="-0.1"/></tt:Shape></tt:Appearance></tt:Object>'
+
+    def test_unknown_xml_encoding_skipped(self):
+        for enc in ("nonexistent", "utf-7", "idna"):
+            self.assertEqual(campub.parse_metadata(f'<?xml version="1.0" encoding="{enc}"?><a/>'.encode()), [], enc)
+
+    def test_nested_frames_counted_once(self):
+        n = 50
+        doc = (f'<tt:MetadataStream {self.NS}>' + '<tt:Frame UtcTime="2026-11-28T12:00:00Z">' * n
+               + self.OB * n + '</tt:Frame>' * n + '</tt:MetadataStream>')
+        self.assertEqual(sum(len(f[2]) for f in campub.parse_metadata(doc.encode())), n)   # not n * n
+
+    def test_setup_deadline_not_extended_by_media(self):
+        import socket, threading, time
+        a, b = socket.socketpair()
+        r = campub.Rtsp.__new__(campub.Rtsp)
+        r.user, r.pw, r.stopping, r.sock, r.buf, r.cseq, r.session, r.auth = "u", "p", (lambda: False), a, b"", 0, None, None
+        a.settimeout(0.05)
+        stop = threading.Event()
+        def media():
+            end = time.monotonic() + 3.0      # stop after 3 s so a broken deadline fails the time check instead of hanging
+            while not stop.is_set() and time.monotonic() < end:
+                try:
+                    b.sendall(b"$\x00\x00\x00")   # an empty interleaved packet every 50 ms, never a response
+                except OSError:
+                    return
+                time.sleep(0.05)
+        threading.Thread(target=media, daemon=True).start()
+        old, campub.CONNECT_S = campub.CONNECT_S, 0.5
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(socket.timeout):
+                r.request("DESCRIBE", "rtsp://x/")
+        finally:
+            campub.CONNECT_S = old
+            stop.set()
+            a.close()
+            b.close()
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def _scripted(self, chunks, budget):
+        """A request whose socket returns `chunks` in order, each recv taking 0.1 s of a fake clock."""
+        import socket, types, time
+        clock = [0.0]
+        class Sock:
+            def sendall(self, data): pass
+            def recv(self, n):
+                clock[0] += 0.1
+                return chunks.pop(0) if chunks else b""
+        r = campub.Rtsp.__new__(campub.Rtsp)
+        r.user, r.pw, r.stopping, r.sock, r.buf, r.cseq, r.session, r.auth = "u", "p", (lambda: False), Sock(), b"", 0, None, None
+        def mono():
+            clock[0] += 1e-6                                  # time passes between any two reads, as it does on a real clock
+            return clock[0]
+        fake = types.SimpleNamespace(monotonic=mono, time=time.time, sleep=time.sleep)
+        old_t, old_c = campub.time, campub.CONNECT_S
+        campub.time, campub.CONNECT_S = fake, budget
+        try:
+            return r.request("DESCRIBE", "rtsp://x/")
+        finally:
+            campub.time, campub.CONNECT_S = old_t, old_c
+
+    OK = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"
+
+    def test_setup_response_in_time_with_media(self):
+        head, _ = self._scripted([b"$\x00\x00\x00", b"$\x00\x00\x00" + self.OK], budget=0.5)
+        self.assertIn(" 200 ", head)                           # media before an on-time response does not fail setup
+
+    def test_setup_response_after_deadline_is_late(self):
+        import socket
+        with self.assertRaises(socket.timeout):               # arrives at 0.1 s, in the same receive as media, budget 0.05 s
+            self._scripted([b"$\x00\x00\x00" + self.OK], budget=0.05)
+
 
 class ArmedDuringHold(unittest.TestCase):
     def test_vehicle_hold_counts_as_armed(self):

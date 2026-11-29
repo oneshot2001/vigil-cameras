@@ -536,8 +536,11 @@ class Rtsp:
         """Setup-phase request: waits for the response (no media flows yet); answers one 401 with digest."""
         for _ in range(2):
             self.send(method, url, extra)
+            deadline = time.monotonic() + CONNECT_S   # one budget for the response: interleaved media must not extend it
             while True:
-                item = self.read(CONNECT_S)
+                item = self.read(max(0.0, deadline - time.monotonic()))
+                if time.monotonic() > deadline:
+                    raise socket.timeout("setup response deadline")   # a response that came in with late media is still late
                 if item[0] == "rtsp":
                     break
             _, head, body = item
@@ -713,7 +716,7 @@ def parse_metadata(doc):
     out = []
     try:
         root = ET.fromstring(doc)
-    except ET.ParseError:
+    except (ET.ParseError, LookupError, ValueError):   # an XML declaration can name an unknown or unusable encoding
         return out
     for fr in root.iter(TT + "Frame"):
         utc = utc_ms(fr.get("UtcTime", ""))
@@ -730,7 +733,7 @@ def parse_metadata(doc):
             if s is not None:
                 sx, sy = _f(s.get("x"), 1.0), _f(s.get("y"), 1.0)
         objs = []
-        for ob in fr.iter(TT + "Object"):
+        for ob in fr.findall(TT + "Object"):   # its own objects only: iter() would also count every nested frame's, N² for N nested frames
             bb = ob.find(f"./{TT}Appearance/{TT}Shape/{TT}BoundingBox")
             if bb is None:
                 continue
@@ -986,7 +989,7 @@ class Watch:
             state = "waiting"
         else:
             state = "on"
-        armed = not silent and (self.arrival is not None or (self.state == "clear" and self.clear_since is not None and mono - self.clear_since >= REARM_S))
+        armed = state == "on" and (self.arrival is not None or (self.state == "clear" and self.clear_since is not None and mono - self.clear_since >= REARM_S))
         return {"state": state, "armed": armed, "cls": self.spec["cls"], "rev": self.spec["rev"], "wakes": self.n, "last": self.last}
 
 
@@ -1114,11 +1117,15 @@ class RtspStream(Stream):
                                 if len(meta) > META_MAX:
                                     meta.clear()
                                 elif m_:
-                                    frames_ = parse_metadata(bytes(meta))
+                                    doc = bytes(meta)
+                                    meta.clear()               # before parsing, so a document that raises cannot stay at the front of the buffer
+                                    try:
+                                        frames_ = parse_metadata(doc)
+                                    finally:
+                                        del doc                # up to META_MAX: not kept alive through a metadata silence
                                     boxes.add(frames_, now)   # fed in every mode, so a flip to live or aligned has boxes at once
                                     if boxes_ok:
                                         self.pub.watch_feed(self, frames_, now)   # boxes_ok false = coordinates unusable
-                                    meta.clear()
                             else:
                                 r = None               # RTCP
                         except (ValueError, struct.error, IndexError):
@@ -1155,6 +1162,7 @@ class RtspStream(Stream):
                                     live = True
                                     attempt = 0
                                     self.say(state="live")
+                                    self.stats_due = True   # the header's watch part is from before the reconnect until the next stats line
                                 if mode == "aligned" and boxes_ok:
                                     hold.append((rgb, f.pts if cap is not None else None, now))
                                     while len(hold) > 2 * a.fps:   # a hold past 2 s means the terminal or decoder is behind: drop the oldest
@@ -1261,12 +1269,12 @@ def main():
                 owner.stats_due = True
             if owner.done:
                 if owner.error:
-                    emit(tile=a.tile, camera=a.camera, ctl=CTL, state="error", error=owner.error)
+                    emit(tile=a.tile, camera=a.camera, state="error", error=owner.error)   # no ctl: the directory is removed next
                 break
             threads[:] = [t for t in threads if t.is_alive() or t is owner or t is pending]
             time.sleep(TICK_S)
     except Exception as e:  # bad registry entry, unreadable registry: say so, then clean up
-        emit(tile=a.tile, camera=a.camera, ctl=CTL, state="error", error=redact(f"{type(e).__name__}: {e}"))
+        emit(tile=a.tile, camera=a.camera, state="error", error=redact(f"{type(e).__name__}: {e}"))
     finally:
         for t in threads:
             t.stop()

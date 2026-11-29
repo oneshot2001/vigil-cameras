@@ -1,6 +1,6 @@
 import type { Register } from 'claude-code'
 
-// vigil-cameras v0.5.2: a grid of live camera tiles in a pane, with ONVIF analytics boxes.
+// vigil-cameras v0.5.3: a grid of live camera tiles in a pane, with ONVIF analytics boxes.
 // /cam                 every camera in the registry
 // /cam <id> [<id>…]    just those (one id = single tile at 1280×720)
 // /cam add <id>…       /cam rm <id>…
@@ -92,6 +92,7 @@ function watchPart(t: Tile): { text: string; alert: boolean } | undefined {
   if (!t.watch) return undefined
   const word = WORDS[t.watch.cls] ?? t.watch.cls
   const w = t.stats?.watch
+  if (t.state !== 'live') return { text: 'watch waiting', alert: false } // its stats are from before the drop
   if (!w || w.rev !== t.watch.rev) return { text: `watch ${word} pending`, alert: false } // not acknowledged yet
   if (w.state !== 'on') return { text: `watch ${w.state}`, alert: false }
   const last = [t.wake, w.last].filter((x): x is Wake => !!x && x.rev === t.watch!.rev).sort((a, b) => b.k - a.k)[0]
@@ -227,9 +228,10 @@ async function stream($: any, t: Tile) {
           if (msg.state === 'error') $.ui.toast(`${t.camera}: ${msg.error ?? 'error'}`)
           $.ui.invalidate('ui.render')
           status($, true)
-        } else if (msg.stats) {
+        } else if (msg.stats && t.state !== 'error') { // a stats line racing the publisher's shutdown must not clear its error
           if (msg.stats.note && msg.stats.note !== t.stats?.note) $.ui.log(`campub ${t.camera}: ${msg.stats.note}`, { to: 'debug' })
           t.stats = msg.stats
+          if (t.state !== 'live') { t.state = 'live'; status($, true) } // stats are sent only while live: repairs a dropped 'live' line
           noteWake($, t, msg.stats.watch?.last)
           $.ui.invalidate('ui.render')
         } else if (msg.wake) {
