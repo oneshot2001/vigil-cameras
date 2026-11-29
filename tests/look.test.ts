@@ -948,6 +948,32 @@ test('asking for a held camera by hand asks the system at once, whatever became 
   k.close()
 })
 
+test('a layout command that names other cameras does not ask again about a held camera; one that names it asks at once', async ($$, on) => {
+  const $ = $$ as any
+  const k = await armed($, on)
+  const [p1] = k.pubs
+  p1!.deaf = true
+  k.alive.add(p1!.pid) // the kill does not take: `ps` still finds it
+  await run($, 'watch q1 off')
+  await k.settle()
+  await k.clock.advance(8_000)
+  k.timers.refuse = true // no timer asks from here: every question below is a command's
+  const before = Date.now() // the first question is asked, and answered "still there", after this
+  k.nudge(p1!)
+  const asks = () => k.seen.events.filter(x => x === 'ps 4001').length
+  await k.until(() => asks() === 1)
+  await k.settle()
+  for (let i = 0; i < 15; i++) await run($, 'add q2') // q1 is kept on screen by each of these, and named by none
+  await run($, 'rm q2')
+  const kept = asks()
+  await run($, 'add q1') // named: asked at once
+  const named = asks()
+  // the kit cannot hold `Date.now`: all of the above has to fall inside the second after that answer, or `sweep` rightly asks again
+  expect(Date.now() - before).toBeLessThan(1000)
+  expect([kept, named]).toEqual([1, 2])
+  k.close()
+})
+
 test('a look can run before its control write is acknowledged: the answer has already said where the frame goes', async ($$, on) => {
   const $ = $$ as any
   const k = await started($, on)

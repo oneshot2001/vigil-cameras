@@ -1,7 +1,7 @@
 import type { Register } from 'claude-code'
 import type { LookBudget } from '../types'
 
-// vigil-cameras v0.6.0: a grid of live camera tiles in a pane, with ONVIF analytics boxes.
+// vigil-cameras v0.6.1: a grid of live camera tiles in a pane, with ONVIF analytics boxes.
 // /cam                 every camera in the registry
 // /cam <id> [<id>…]    just those (one id = single tile at 1280×720)
 // /cam add <id>…       /cam rm <id>…
@@ -433,12 +433,13 @@ function body(t: Tile) {
 
 // A tile that should have a publisher and has none gets one, unless this camera's last publisher (this tile's or an
 // earlier tile's) has not gone yet: then onEof starts it. So one camera never has two publishers.
-function start($: any, t: Tile) {
+function start($: any, t: Tile, asked = true) {
   if (t.pub || !tiles.includes(t)) return
   t.want = true
   const before = last.get(t.camera)
   if (before && !(before.phase === 'gone' && before.confirmed)) {
-    if (before.phase === 'gone') confirm($, before, true) // it was killed and its exit not seen: ask the system now
+    // it was killed and its exit not seen: ask the system, now if the person asked for this camera, else no more than once a second
+    if (before.phase === 'gone') confirm($, before, asked)
     return
   }
   t.state = 'starting'
@@ -765,8 +766,9 @@ function remove($: any, t: Tile) {
 }
 
 // Make the tiles on screen match `cameras`: those that left are stopped, those that are new are started, and one
-// whose size changed is told; its publisher swaps streams itself, so it never stops drawing.
-function apply($: any, cameras: string[]) {
+// whose size changed is told; its publisher swaps streams itself, so it never stops drawing. `asked` are the cameras
+// the command named: a tile it only kept is not, for the question about a held camera, one the person asked for.
+function apply($: any, cameras: string[], asked: string[]) {
   const [w, h] = sizeFor(cameras.length)
   const keep = tiles.filter(t => cameras.includes(t.camera))
   const leaving = tiles.filter(t => !keep.includes(t))
@@ -786,18 +788,18 @@ function apply($: any, cameras: string[]) {
       t.ver++
       flush($, t)
     }
-    retry($, t)
+    retry($, t, asked.includes(t.camera))
   }
   $.ui.invalidate('ui.render')
 }
 
 // The person asked for this tile to run: one that is stopped is started, and one whose publisher is on its way out
 // gets a successor, whatever ended the last one; failures before this request no longer count against it.
-function retry($: any, t: Tile) {
+function retry($: any, t: Tile, asked = true) {
   if (t.pub?.phase === 'running') return
   t.strikes = 0
   t.want = true
-  if (!t.pub) start($, t)
+  if (!t.pub) start($, t, asked)
 }
 
 // Give the given tiles a new boxes mode on their running streams; a dead tile is started again.
@@ -1006,7 +1008,7 @@ export const register: Register = on => {
         if (gen !== paneGen) await $.ui.close({ id: PANE }) // the person closed it while it was opening: it stays closed, and no tile is made
         return closed
       }
-      apply($, cameras)
+      apply($, cameras, words[0] === 'add' ? words.slice(1) : words[0] === 'rm' ? [] : cameras)
       const [w, h] = sizeFor(cameras.length)
       const held = tiles.filter(t => t.pub?.phase !== 'running').map(t => t.camera) // its last publisher, this tile's or an earlier one's, has not gone yet
       return { text: `Streaming ${cameras.join(', ')} at ${w}×${h}${opened.isPlaced ? '' : ' (pane waits for room)'}${held.length ? `; ${held.join(', ')} ${held.length > 1 ? 'start' : 'starts'} when the previous publisher has gone` : ''}.` }
