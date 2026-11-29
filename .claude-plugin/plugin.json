@@ -1,5 +1,6 @@
 {
   "name": "vigil-cameras",
-  "version": "0.5.5",
-  "description": "Live IP camera tiles in a Claude Code pane (RTSP → PyAV → POSIX shm → Image blit; mode and size change without a restart)."
+  "version": "0.6.0",
+  "description": "Live IP camera tiles in a Claude Code pane (RTSP → PyAV → POSIX shm → Image blit; mode and size change without a restart).",
+  "types": "./types/index.d.ts"
 }

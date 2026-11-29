@@ -4,16 +4,19 @@ object, one JSON line per frame on stdout for the pane mod to blit.
 
   campub.py --camera q6358 [--tile 0] [--size 640x360] [--fps 15] [--boxes live|aligned|off]
 
-Lines:  {"tile":0,"shm":"/vc3f9a1c-0-17","w":640,"h":360}
+Lines:  {"tile":0,"state":"starting","camera":"q6358","ctl":"/…/ctl.json","pid":4242}   (first)
+        {"tile":0,"shm":"/vc3f9a1c-0-17","w":640,"h":360}
         {"tile":0,"state":"connecting|live|reconnecting|stopped|error","camera":"q6358","ctl":"/…/ctl.json",...}
         {"tile":0,"stats":{"boxes":"live","objects":3,"box_age_ms":480,"meta_lag_ms":560,"held":0,"unmatched":2,"size":"1280x720"},"ctl":"…"}
         {"tile":0,"swap":{"size":"640x360","state":"starting|connecting|reconnecting|done|error",...}}
-        {"tile":0,"wake":{"cls":"Vehicle","rev":3,"n":7,"utc_ms":…}}
+        {"tile":0,"wake":{"cls":"Vehicle","rev":3,"n":7,"utc_ms":…,"seen_utc_ms":…[,"frame":"pinned|none"]}}
+        {"tile":0,"look":{"n":7,"rev":3,"bytes":…,"sha256":"…","w":640,"h":360,"frame_utc_ms":…}}   or {"n":7,"rev":3,"failed":"busy|…"}
         {"tile":0,"edge":{"state":"present|clear|unknown","mono_ms":…,"utc_ms":…,"seq":12}}
 
 Control (v0.4): the publisher owns a small JSON file, `ctl` on every state/stats line. The mod
 writes the whole desired state to it, `{"boxes":"live|aligned|off","size":"WxH","watch":…}`, and
-the publisher reads it every 0.25 s. A boxes change is applied on the running stream. A size
+the publisher reads it every 0.25 s. `{"stop":true}` (v0.6) asks it to end: it stops as on SIGTERM,
+and the end of its output is its exit. A boxes change is applied on the running stream. A size
 change opens a second RTSP session at the new size beside the running one and hands
 publication over once it has a decoded frame (the "swap" lines), so nothing goes black;
 the old session is then closed.
@@ -25,6 +28,14 @@ its class, is a `wake` (stamped with the arrival's camera time). Every occupancy
 change is an `edge` line, so any rearm time can be replayed offline. One watch state per
 publisher, fed only by the owner stream; it starts from no baseline on every connection,
 promotion and watch change, so setting a watch never fires by itself.
+
+Look (v0.6): a watch with `"look": true` (only that JSON value) also keeps the last second of decoded
+pictures, and on a wake writes the one captured nearest the analytics sample that fired it
+(`seen_utc_ms`; within one frame interval, else none) as `look-<n>.png` beside the control file: the
+decoded picture as it is, no boxes.
+The wake says whether that frame was there (`frame`); the `look` line says the file is written, or
+why not. One such file at most; it is deleted when the watch changes or goes, on exit, and 30 s
+after it was written. Without `look` none of this runs: no pictures are kept and nothing is written.
 
 Decoding: this process speaks RTSP itself (TCP interleaved, MD5 digest, never Basic), depacketizes
 H.264, decodes with PyAV (libavcodec in-process, required) so every frame keeps its camera capture
@@ -62,6 +73,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from collections import OrderedDict, deque
 from itertools import islice
 from multiprocessing import shared_memory
@@ -211,7 +223,7 @@ class Want:
 
 
 def parse_watch(d):
-    """The control file's watch → {"cls", "rect", "rev"} or None. ValueError/KeyError/TypeError when invalid."""
+    """The control file's watch → {"cls", "rect", "rev"[, "look": True]} or None. ValueError/KeyError/TypeError when invalid."""
     if d is None:
         return None
     cls, rev = d["cls"], d["rev"]
@@ -226,7 +238,10 @@ def parse_watch(d):
         if not (l < r and b < t):
             raise ValueError("watch rect")
         rect = (l, t, r, b)
-    return {"cls": cls, "rect": rect, "rev": rev}
+    spec = {"cls": cls, "rect": rect, "rev": rev}
+    if d.get("look") is True:   # only the JSON value true asks for look frames
+        spec["look"] = True
+    return spec
 
 
 class Control:
@@ -247,6 +262,9 @@ class Control:
             return False
         try:
             d = json.loads(raw)
+            if d.get("stop") is True:
+                stop.set()   # the mod asks this publisher to end itself; it then reads our output to its end, which is our exit
+                return False
             boxes = d["boxes"]
             w, h = (int(x) for x in str(d["size"]).lower().split("x"))
             watch = parse_watch(d.get("watch"))
@@ -266,7 +284,7 @@ class Publisher:
     """Writes frames to fresh shm objects. Exactly one stream, the owner, may publish or report;
     ownership moves under the lock, so a stream being retired mid-frame publishes nothing."""
 
-    def __init__(self, tile):
+    def __init__(self, tile, look_dir=None):
         self.tile = tile
         self.ns = secrets.token_hex(3)   # per-publisher namespace: two sessions never share a name
         self.last = None                 # (name, monotonic time written)
@@ -274,6 +292,13 @@ class Publisher:
         self.lock = threading.Lock()
         self.owner = None
         self.watch = Watch()
+        self.look_dir = look_dir         # where look frames go (main's 0700 directory)
+        self.look_file = None            # (path, monotonic time written): the one look frame on disk
+        self.look_tmp = None             # the temporary file a worker is writing: registered, so a revocation can delete it
+        self.look_trash = set()          # files whose deletion failed: retried on every tick and at exit; nothing new is staged meanwhile
+        self.look_worker = None          # the one encode under way
+        self.look_void = False           # stopping: nothing pending may still be published
+        self.encode = look_png
 
     def publish(self, stream, frame, w, h):
         with self.lock:
@@ -300,6 +325,8 @@ class Publisher:
 
     def watch_set(self, spec):
         with self.lock:
+            if spec != self.watch.spec:
+                self._look_revoke()   # the frame was kept for the watch that is going
             self._watch_out(self.watch.set(spec, time.monotonic()))
 
     def watch_reset(self, stream):
@@ -308,16 +335,129 @@ class Publisher:
             if self.owner is stream:
                 self._watch_out(self.watch.reset(time.monotonic()))
 
-    def watch_feed(self, stream, frames, mono):
-        """One metadata document's frames, from the owner only, checked and emitted under the lock."""
+    def watch_feed(self, stream, frames, mono, history=None):
+        """One metadata document's frames, from the owner only, checked and emitted under the lock.
+        For a watch with look on, the wake's frame is taken from the owner's `history` here, before the wake line
+        goes out and under the same owner check: a hand-over or a new watch cannot come between a wake and its frame."""
         with self.lock:
-            if self.owner is stream:
-                self._watch_out(self.watch.feed(frames, mono))
+            if self.owner is not stream:
+                return
+            events = self.watch.feed(frames, mono)
+            pinned = []
+            for kind, rec in events:
+                if kind == "wake" and self.watch.spec.get("look") and history is not None and self.look_dir is not None:
+                    frame, cap = history.find(rec["seen_utc_ms"], mono)
+                    rec["frame"] = "none" if frame is None else "pinned"
+                    if frame is None:
+                        rec["miss"] = cap
+                    else:
+                        pinned.append((frame, cap, rec))
+            self._watch_out(events)
+            for frame, cap, rec in pinned:
+                if self.look_worker is not None and self.look_worker.is_alive():
+                    self._look_say(rec["n"], rec["rev"], failed="busy")
+                else:
+                    self.look_worker = threading.Thread(target=self._look_run, daemon=True,
+                                                        args=(frame, rec["rev"], rec["n"], cap, stream.w, stream.h))
+                    self.look_worker.start()
 
     def watch_tick(self):
         """From main's timer, so a silence (a reconnect included) turns unknown even with no stats line."""
         with self.lock:
             self._watch_out(self.watch.tick(time.monotonic()))
+            for path in list(self.look_trash):
+                self._look_unlink(path)
+            if self.look_file is not None and time.monotonic() - self.look_file[1] > LOOK_FILE_S:
+                self._look_unlink(self.look_file[0])   # a watch that never wakes again does not keep its last frame
+                self.look_file = None
+
+    def _look_say(self, n, rev, **kv):
+        """Under self.lock: the look line for wake n, also kept on the last-wake record (stats) while that wake is the newest."""
+        look = {"n": n, "rev": rev, **kv}
+        if self.watch.last is not None and self.watch.last["n"] == n:
+            self.watch.last["look"] = look
+        emit(tile=self.tile, look=look)
+
+    def _look_ok(self, rev):
+        """Under self.lock: the watch that fired is still the one set, with look on, and the publisher is not stopping."""
+        spec = self.watch.spec
+        return not self.look_void and spec is not None and spec.get("look") is True and spec["rev"] == rev
+
+    def _look_unlink(self, path):
+        """Under self.lock. False when the file is still there: it is then remembered and tried again."""
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self.look_trash.add(path)
+            return False
+        self.look_trash.discard(path)
+        return True
+
+    def _look_revoke(self):
+        """Under self.lock: the watch changed or the publisher is stopping. The published frame goes now, and so does
+        a temporary file a worker is still writing (its commit then finds the watch gone and publishes nothing)."""
+        for path in (self.look_file and self.look_file[0], self.look_tmp, *self.look_trash):
+            if path:
+                self._look_unlink(path)
+        self.look_file = None
+
+    def _look_run(self, frame, rev, n, utc, w, h):
+        """The worker: encodes off the stream thread and outside the lock; opens its temporary file under the lock,
+        and only if the watch that fired is still the one set; writes outside the lock; publishes under the lock on
+        the same condition. Whatever goes wrong, no temporary file stays, and there is never a second final file."""
+        final = os.path.join(self.look_dir, f"look-{n}.png")   # n: the publisher-wide wake count, never reused
+        tmp = final + ".tmp"
+        why = data = fd = None
+        try:
+            data, pw, ph = self.encode(frame)
+            del frame
+            if pw > w or ph > h:
+                raise ValueError(f"the picture is {pw}x{ph}, larger than the {w}x{h} tile")
+        except Exception as e:   # the decoder's frame or zlib: the look fails, the video goes on
+            why = redact(f"{type(e).__name__}: {e}")
+        with self.lock:
+            if not self._look_ok(rev):
+                return   # revoked while encoding: nothing is written at all
+            if why is None and self.look_trash:
+                why = "an earlier look frame could not be deleted"
+            if why is None:
+                try:
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    self.look_tmp = tmp
+                except OSError as e:
+                    why = redact(f"{type(e).__name__}: {e}")
+            if why is not None:
+                self._look_say(n, rev, failed=why)
+                return
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        except Exception as e:   # the disk
+            why = redact(f"{type(e).__name__}: {e}")
+        with self.lock:
+            self.look_tmp = None
+            ok = self._look_ok(rev)   # false after a revocation, which has already deleted the temporary file
+            if ok and why is None and self.look_trash:
+                why = "an earlier look frame could not be deleted"   # it came due while this one was being written
+            if ok and why is None:
+                old, self.look_file = self.look_file, None
+                if old is not None and not self._look_unlink(old[0]):
+                    why = "the previous look frame could not be deleted"   # it is retried every tick; never two final files
+                else:
+                    try:
+                        os.rename(tmp, final)
+                        self.look_file = (final, time.monotonic())
+                    except OSError as e:
+                        why = redact(f"{type(e).__name__}: {e}")
+            if self.look_file is None or self.look_file[0] != final:
+                self._look_unlink(tmp)
+            if ok:
+                if why is None:
+                    self._look_say(n, rev, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), w=pw, h=ph, frame_utc_ms=utc)
+                else:
+                    self._look_say(n, rev, failed=why)
 
     def _publish(self, frame, w, h):
         if self.last:
@@ -344,7 +484,15 @@ class Publisher:
         emit(tile=self.tile, shm="/" + name, w=w, h=h)
         return True
 
+    def look_end(self):
+        """Stopping: nothing pending may publish and what is on disk goes. The watch spec is unchanged at exit, so
+        this, not the spec, is what stops a worker that is still encoding or writing."""
+        with self.lock:
+            self.look_void = True
+            self._look_revoke()
+
     def cleanup(self):
+        self.look_end()
         with self.lock:
             self.owner = None
             if not self.last:
@@ -434,6 +582,7 @@ MIN_PRESENT_S = {"Vehicle": 1.0}   # watch: camera-time a presence must last to 
                                    # 1499 vehicle wakes on one camera were analytics flicker shorter than 1 s; half of real
                                    # person visits on another lasted under 1.6 s, so people are not held
 WATCH_CLASSES = ("Human", "Vehicle")
+LOOK_FILE_S = 30.0   # a look frame is deleted this long after it was written: the mod ends a look 30 s after admitting it
 # What one camera may make this process hold. The two numbers are the owner's (2026-11-28), set over what the three lab
 # cameras send: exactly one Source value each; at most 29 objects in a frame (a road at morning rush hour, 2026-11-03).
 SOURCES_MAX = 4     # analytics Source values taken per connection; frames from any later one are ignored
@@ -1057,7 +1206,8 @@ class Watch:
             return []
         self.n += 1
         self.k += 1
-        self.last = {"cls": self.spec["cls"], "rev": self.spec["rev"], "n": self.n, "k": self.k, "utc_ms": self.arrival}
+        self.last = {"cls": self.spec["cls"], "rev": self.spec["rev"], "n": self.n, "k": self.k, "utc_ms": self.arrival,
+                     "seen_utc_ms": u}   # the sample showing the class in the zone that fired it: the arrival itself, or the one completing the hold
         self.arrival = None
         return [("wake", self.last)]
 
@@ -1126,6 +1276,77 @@ class Watch:
         return {"state": state, "armed": armed, "cls": self.spec["cls"], "rev": self.spec["rev"], "wakes": self.n, "last": self.last}
 
 
+class LookHistory:
+    """The decoder's last pictures, for a watch with look on: (capture ms, frame, monotonic time decoded). The stream
+    hands `keep` the watch it is asked for on every pass, and None when it disconnects: pictures are kept only while
+    that watch has look on. One larger than the tile in either dimension is never kept (a camera that sends more
+    than it was asked for gets no look at that size). A picture leaves when it was decoded more than HOLD_CAP_S ago
+    (checked on every pass, so a stalled video releases them and cannot serve an old one) and the list never holds
+    more than `most`.
+    `tol_ms` is one video frame interval: the analytics run on their own clock (10 a second against 15 pictures on
+    the lab cameras; on a road at night one sample in three fell on a picture's own millisecond, 2026-11-28), so
+    the picture for a sample is the one captured nearest to it, and none if that is further than one interval."""
+
+    def __init__(self, most, tol_ms, w, h):
+        self.most = most
+        self.tol_ms = tol_ms
+        self.w, self.h = w, h
+        self.frames = deque()
+        self.on = False
+
+    def keep(self, spec, mono):
+        self.on = spec is not None and spec.get("look") is True
+        if not self.on:
+            self.frames.clear()
+        self._age(mono)
+
+    def offer(self, frame, mono):
+        """A decoded picture, with its own capture time in `pts` (0 for a unit that carried none)."""
+        self.add(frame.pts if frame.width <= self.w and frame.height <= self.h else None, frame, mono)
+
+    def _age(self, mono):
+        while self.frames and mono - self.frames[0][2] > HOLD_CAP_S:
+            self.frames.popleft()
+
+    def add(self, cap, frame, mono):
+        """`cap` is the returned picture's own capture time; one without (None or 0) can never be matched, so is not kept."""
+        if self.on and cap:
+            self.frames.append((cap, frame, mono))
+            while len(self.frames) > self.most:
+                self.frames.popleft()
+        self._age(mono)
+
+    def find(self, seen, mono):
+        """(frame, its capture ms) for the picture captured nearest `seen`, the earlier of two equally near; or
+        (None, why) when none is within tol_ms: `empty` (no timed picture in the last HOLD_CAP_S), `left` (the
+        sample is older than every kept picture), `early` (newer: its picture is not decoded yet), `gap` (between
+        two). Capture times are taken as they are, whatever order they arrived in."""
+        self._age(mono)
+        if not self.frames:
+            return None, "empty"
+        cap, frame = min(((c, f) for c, f, _ in self.frames), key=lambda x: (abs(x[0] - seen), x[0]))
+        if abs(cap - seen) <= self.tol_ms:
+            return frame, cap
+        caps = [c for c, _, _ in self.frames]
+        return None, "left" if seen < min(caps) else "early" if seen > max(caps) else "gap"
+
+
+def look_png(frame):
+    """A decoded av.VideoFrame → (PNG bytes, width, height): the whole picture as decoded, no padding, no boxes.
+    zlib level 1: 7.8 ms at 640×360 and 22.3 ms at 1280×720 on a night frame (2026-11-28)."""
+    pic = frame.reformat(format="rgb24")
+    plane = pic.planes[0]
+    w, h, ls = pic.width, pic.height, plane.line_size
+    src = bytes(plane)
+    raw = b"".join(b"\x00" + src[y * ls:y * ls + w * 3] for y in range(h))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b"")), w, h
+
+
 def sdp_tracks(sdp, base):
     """[(media, control_url)] per m= section, controls resolved against the DESCRIBE base (RFC 2326 C.1.1)."""
     out = []
@@ -1161,6 +1382,7 @@ class RtspStream(Stream):
             errors = deque(maxlen=5)
             rtsp = None
             live = False
+            history = self.history = LookHistory(2 * a.fps, 1000 // max(1, a.fps), w, h)   # per connection; the same ceiling as the aligned hold
             try:
                 rtsp = Rtsp(host, cam["user"], pw, self.stopping)
                 del pw
@@ -1225,6 +1447,7 @@ class RtspStream(Stream):
                     self.sink(rgb)
 
                 while not self.stopping():
+                    history.keep(self.want.watch, time.monotonic())
                     want_mode = self.want.v[0]
                     if want_mode != mode:
                         if mode == "aligned":
@@ -1261,7 +1484,7 @@ class RtspStream(Stream):
                                     if frames_ is not None:
                                         boxes.add(frames_, now)   # fed in every mode, so a flip to live or aligned has boxes at once
                                         if boxes_ok:
-                                            self.pub.watch_feed(self, frames_, now)   # boxes_ok false = coordinates unusable
+                                            self.pub.watch_feed(self, frames_, now, history)   # boxes_ok false = coordinates unusable
                             else:
                                 r = None               # RTCP
                         except (ValueError, struct.error, IndexError):
@@ -1279,6 +1502,7 @@ class RtspStream(Stream):
                             except av.error.InvalidDataError:
                                 frames = []
                             for f in frames:
+                                history.offer(f, now)   # the decoder's own picture, before the tile conversion and the boxes
                                 if rect is None or (f.width, f.height) != rect[4:]:
                                     rect = content_rect(f.width, f.height, w, h) + (f.width, f.height)
                                 ox, oy, cw, ch_ = rect[:4]
@@ -1325,6 +1549,7 @@ class RtspStream(Stream):
             except Exception as e:   # RTSP, socket, decoder or a bug: the tile reconnects rather than dies
                 errors.append(redact(f"{type(e).__name__}: {e}"))
             finally:
+                history.keep(None, 0.0)   # nothing of this connection's is kept through the backoff
                 if rtsp is not None:
                     rtsp.close()
                 self.clear_ready()
@@ -1352,8 +1577,9 @@ def main():
     tmp = tempfile.mkdtemp(prefix="campub-")           # 0700 under the per-user TMPDIR; names never come from the registry
     CTL = os.path.join(tmp, "ctl.json")
     os.close(os.open(CTL, os.O_WRONLY | os.O_CREAT, 0o600))
+    emit(tile=a.tile, camera=a.camera, state="starting", ctl=CTL, pid=os.getpid())   # first: where to write to it, and which process it is
     want = Want((a.boxes, w, h))
-    pub = Publisher(a.tile)
+    pub = Publisher(a.tile, tmp)
     threads = []
     try:
         with open(REGISTRY) as f:
@@ -1412,11 +1638,14 @@ def main():
     except Exception as e:  # bad registry entry, unreadable registry: say so, then clean up
         emit(tile=a.tile, camera=a.camera, state="error", error=redact(f"{type(e).__name__}: {e}"))
     finally:
+        pub.look_end()   # first: from here no look frame is written or left, however long the streams take to stop
         for t in threads:
             t.stop()
         for t in threads:
             t.join(2 * TICK_S + TCP_CONNECT_S)   # a stream wakes every 0.25 s; a connect attempt within 3 s; daemon threads die with us past that
         pub.cleanup()
+        if pub.look_worker is not None:
+            pub.look_worker.join(2 * TICK_S + TCP_CONNECT_S)   # it sees look_void and removes its own temporary file
         try:
             for name in os.listdir(tmp):
                 os.unlink(os.path.join(tmp, name))

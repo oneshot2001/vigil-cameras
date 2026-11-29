@@ -13,6 +13,7 @@ campub = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(campub)
 R = campub.REARM_S
 
+LOOK = {"cls": "Human", "rect": None, "rev": 1, "look": True}   # what the stream hands LookHistory.keep while a look watch is wanted
 CAR = (-0.2, 0.0, 0.2, -0.4, "Vehicle")      # foot at (0, -0.4)
 PERSON = (-0.2, 0.0, 0.2, -0.4, "Human")
 
@@ -779,6 +780,717 @@ class StaleNonce(unittest.TestCase):
         self.due(r)
         with self.assertRaises(campub.RtspError):
             r.answered(self.stale(1, "new"))
+
+
+class Look(unittest.TestCase):
+    """Slice 2, publisher side: the frame a watch with look on fired on, pinned at the wake and written once."""
+
+    def setUp(self):
+        import copy, tempfile, threading
+        self.out = []
+        self._emit = campub.emit
+        campub.emit = lambda **kv: self.out.append(copy.deepcopy(kv))   # as written to the pipe at that moment: a later change to the record is not seen
+        self._hold = campub.MIN_PRESENT_S
+        campub.MIN_PRESENT_S = {}
+        self.dir = tempfile.mkdtemp(prefix="campub-test-")
+        self.pub = campub.Publisher(0, self.dir)
+        self.pub._publish = lambda *a: True
+        self.gate = threading.Event()            # set: the encoder returns at once
+        self.gate.set()
+        self.encoded = []
+        def encode(frame):
+            self.encoded.append(frame)
+            self.gate.wait(5)
+            if frame == "bad":
+                raise ValueError("no such picture")
+            return ("PNG:" + frame).encode(), 640, 360
+        self.pub.encode = encode
+        self.s = type("S", (), {"ready": b"x", "w": 640, "h": 360})()
+        self.pub.owner = self.s
+        self.c = Clock()
+        self.h = campub.LookHistory(30, 66, 640, 360)
+        self.h.keep(LOOK, 0.0)                   # what the stream says while a look watch is wanted
+
+    def tearDown(self):
+        import shutil
+        self.gate.set()
+        self.join()
+        campub.emit = self._emit
+        campub.MIN_PRESENT_S = self._hold
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def join(self):
+        if self.pub.look_worker is not None:
+            self.pub.look_worker.join(5)
+
+    def files(self):
+        return sorted(os.listdir(self.dir))
+
+    def arm(self, rev=1, look=True):
+        """A person watch, a baseline and REARM_S of absence: the next person frame wakes."""
+        self.pub.watch_set({"cls": "Human", "rect": None, "rev": rev, **({"look": True} if look else {})})
+        for dt in [0.1] + [1.0] * int(R):
+            mono, utc = self.c.step(dt)
+            self.pub.watch_feed(self.s, doc(utc), mono, self.h)
+
+    def arrive(self, frame="f1", lag=0.5):
+        """A picture is decoded, and `lag` s later the analytics for that same instant arrive."""
+        mono, utc = self.c.step(0.1)
+        if frame is not None:
+            self.h.add(utc, frame, mono)
+        self.pub.watch_feed(self.s, doc(utc, PERSON), mono + lag, self.h)
+        self.c.mono += lag
+        return utc
+
+    def lines(self, kind):
+        return [kv[kind] for kv in self.out if kind in kv]
+
+    # --- LookHistory
+
+    def test_find_takes_the_nearest_picture_within_one_interval_and_names_each_miss(self):
+        h = campub.LookHistory(30, 66, 640, 360)
+        h.keep(LOOK, 10.0)
+        self.assertEqual(h.find(1000, 10.0), (None, "empty"))
+        for i, cap in enumerate((1000, 1067, 1133, 1400)):    # then nothing decoded for four intervals
+            h.add(cap, f"f{cap}", 10.0 + i / 15)
+        self.assertEqual([h.find(u, 10.3) for u in (1000, 1020, 1034, 1100, 1101, 1199, 1334, 1466, 934)],
+                         [("f1000", 1000), ("f1000", 1000), ("f1067", 1067), ("f1067", 1067), ("f1133", 1133), ("f1133", 1133), ("f1400", 1400), ("f1400", 1400), ("f1000", 1000)])
+        self.assertEqual([h.find(u, 10.3) for u in (933, 1200, 1333, 1467)], [(None, "left"), (None, "gap"), (None, "gap"), (None, "early")])
+
+    def test_capture_times_are_taken_as_they_are_whatever_order_they_came_in(self):
+        h = campub.LookHistory(30, 66, 640, 360)
+        h.keep(LOOK, 10.0)
+        h.add(1060, "later", 10.0)
+        h.add(1000, "earlier", 10.01)
+        self.assertEqual(h.find(1030, 10.02), ("earlier", 1000))      # equally near: the earlier capture
+        h.keep(None, 10.02)
+        h.keep(LOOK, 10.02)
+        h.add(1300, "a", 10.03)
+        h.add(1000, "b", 10.04)
+        self.assertEqual([h.find(u, 10.05)[1] for u in (1150, 900, 1400)], ["gap", "left", "early"])
+
+    def test_nothing_is_kept_unless_a_look_watch_is_wanted(self):
+        h = campub.LookHistory(30, 66, 640, 360)
+        h.add(1000, "f", 10.0)                                # before the stream has said anything
+        self.assertEqual(len(h.frames), 0)
+        h.keep(LOOK, 10.0)
+        h.add(1067, "g", 10.07)
+        self.assertEqual(len(h.frames), 1)
+        h.keep(None, 10.1)                                   # the watch went, or the connection dropped
+        h.add(1133, "h", 10.13)
+        self.assertEqual(len(h.frames), 0)
+
+    def test_keeping_follows_the_watch_it_is_handed(self):
+        h = campub.LookHistory(30, 66, 640, 360)
+        for spec in (None, {"cls": "Human", "rect": None, "rev": 1}, {"cls": "Human", "rect": None, "rev": 1, "look": 1}):
+            h.keep(spec, 10.0)
+            h.add(1000, "f", 10.0)
+            self.assertEqual(len(h.frames), 0, spec)
+        h.keep(LOOK, 10.0)
+        h.add(1000, "f", 10.0)
+        self.assertEqual(len(h.frames), 1)
+
+    def test_a_picture_larger_than_the_tile_in_either_dimension_is_not_kept(self):
+        import collections
+        F = collections.namedtuple("F", "width height pts")
+        h = campub.LookHistory(30, 66, 640, 360)
+        h.keep(LOOK, 10.0)
+        for i, (w, hh) in enumerate(((641, 360), (640, 361), (1920, 1080))):
+            h.offer(F(w, hh, 1000 + i), 10.0)
+        self.assertEqual(len(h.frames), 0)
+        h.offer(F(640, 360, 2000), 10.0)
+        h.offer(F(320, 180, 2067), 10.0)                      # smaller is the tile's own letterboxed picture
+        h.offer(F(640, 360, 0), 10.0)                         # no capture time of its own
+        self.assertEqual([c for c, _, _ in h.frames], [2000, 2067])
+
+    def test_an_idle_pass_releases_old_pictures(self):
+        h = campub.LookHistory(30, 66, 640, 360)
+        h.keep(LOOK, 10.0)
+        h.add(1000, "f", 10.0)
+        h.keep(LOOK, 10.0 + campub.HOLD_CAP_S + 0.01)         # the video stalled: no add, no lookup, only the loop turning
+        self.assertEqual(len(h.frames), 0)
+
+    def test_a_picture_without_its_own_capture_time_is_not_kept(self):
+        h = campub.LookHistory(30, 66, 640, 360)
+        h.keep(LOOK, 10.0)
+        h.add(0, "untimed", 10.0)                             # pts 0: the unit carried no capture time
+        h.add(None, "untimed", 10.0)
+        self.assertEqual((len(h.frames), h.find(0, 10.0)), (0, (None, "empty")))
+        h.add(5_000_000, "after a jump", 10.1)                # a large step in camera time is just another capture time
+        self.assertEqual(h.find(5_000_000, 10.1), ("after a jump", 5_000_000))
+
+    def test_pictures_leave_by_decode_age_even_when_no_new_one_comes(self):
+        h = campub.LookHistory(30, 66, 640, 360)
+        h.keep(LOOK, 10.0)
+        h.add(1000, "f", 10.0)
+        self.assertEqual(h.find(1000, 10.0 + campub.HOLD_CAP_S), ("f", 1000))
+        self.assertEqual(h.find(1000, 10.0 + campub.HOLD_CAP_S + 0.01), (None, "empty"))   # the video stalled: nothing old is served
+        h.add(2000, "g", 20.0)
+        h.add(0, "untimed", 20.0 + campub.HOLD_CAP_S + 0.01)  # an untimed picture still ages the others out
+        self.assertEqual(len(h.frames), 0)
+
+    def test_never_more_than_the_ceiling(self):
+        h = campub.LookHistory(30, 66, 640, 360)
+        h.keep(LOOK, 10.0)
+        for i in range(100):
+            h.add(1000 + i, i, 10.0 + i / 1000)
+        self.assertEqual([f for _, f, _ in h.frames], list(range(70, 100)))
+
+    # --- the look bit
+
+    def test_only_the_json_value_true_turns_look_on(self):
+        base = {"cls": "Human", "rev": 1}
+        self.assertEqual(campub.parse_watch({**base, "look": True}), {"cls": "Human", "rect": None, "rev": 1, "look": True})
+        for v in (False, None, 1, "true", [True], {"on": True}):
+            self.assertEqual(campub.parse_watch({**base, "look": v}), {"cls": "Human", "rect": None, "rev": 1}, repr(v))
+        self.assertEqual(campub.parse_watch(base), {"cls": "Human", "rect": None, "rev": 1})
+
+    def test_without_look_a_wake_pins_nothing_and_writes_nothing(self):
+        self.h.keep(None, 0.0)                               # what the stream says for a plain watch
+        self.arm(look=False)
+        self.arrive()
+        self.assertEqual(len(self.h.frames), 0)
+        (wake,) = self.lines("wake")
+        self.assertNotIn("frame", wake)
+        self.assertEqual((self.pub.look_worker, self.lines("look"), self.files()), (None, [], []))
+
+    # --- pin, encode, publish
+
+    def test_the_wake_says_pinned_before_it_goes_out_and_the_file_follows(self):
+        self.arm()
+        utc = self.arrive("f1")
+        self.join()
+        (wake,) = self.lines("wake")
+        self.assertEqual((wake["frame"], wake["seen_utc_ms"], wake["utc_ms"]), ("pinned", utc, utc))
+        (look,) = self.lines("look")
+        data = b"PNG:f1"
+        self.assertEqual(look, {"n": 1, "rev": 1, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "w": 640, "h": 360, "frame_utc_ms": utc})
+        self.assertEqual(self.files(), ["look-1.png"])
+        with open(os.path.join(self.dir, "look-1.png"), "rb") as f:
+            self.assertEqual(f.read(), data)
+        self.assertEqual(os.stat(os.path.join(self.dir, "look-1.png")).st_mode & 0o777, 0o600)
+        kinds = [k for kv in self.out for k in ("wake", "look") if k in kv]
+        self.assertEqual(kinds, ["wake", "look"])
+        self.assertEqual(self.pub.watch.stats(True)["last"]["look"], look)   # recoverable from stats if either line was dropped
+
+    def test_a_publisher_with_nowhere_to_write_pins_nothing(self):
+        self.pub.look_dir = None
+        self.arm()
+        self.arrive("f1")
+        (wake,) = self.lines("wake")
+        self.assertNotIn("frame", wake)
+        self.assertEqual((self.pub.look_worker, self.lines("look")), (None, []))
+
+    def test_no_matching_picture_is_a_wake_without_a_frame(self):
+        self.arm()
+        self.arrive(None)
+        (wake,) = self.lines("wake")
+        self.assertEqual((wake["frame"], wake["miss"]), ("none", "empty"))
+        self.assertEqual((self.pub.look_worker, self.lines("look"), self.files()), (None, [], []))
+
+    def test_a_vehicle_look_is_the_sample_that_completed_the_hold(self):
+        campub.MIN_PRESENT_S = {"Vehicle": 1.0}
+        self.pub.watch_set({"cls": "Vehicle", "rect": None, "rev": 1, "look": True})
+        for dt in [0.1] + [1.0] * int(R):
+            mono, utc = self.c.step(dt)
+            self.pub.watch_feed(self.s, doc(utc), mono, self.h)
+        caps = []
+        for i in range(12):                                   # a car present for 1.1 s, a picture and its analytics every 100 ms
+            mono, utc = self.c.step(0.1)
+            caps.append(utc)
+            self.h.add(utc, f"car{i}", mono)
+            self.pub.watch_feed(self.s, doc(utc, CAR), mono, self.h)
+        self.join()
+        (wake,) = self.lines("wake")
+        self.assertEqual((wake["utc_ms"], wake["seen_utc_ms"], wake["frame"]), (caps[0], caps[10], "pinned"))
+        self.assertEqual(self.encoded, ["car10"])             # never the arrival's picture, never the newest
+        self.assertEqual(self.lines("look")[0]["frame_utc_ms"], caps[10])
+
+    def test_the_look_line_carries_the_pictures_own_capture_time(self):
+        self.arm()
+        mono, utc = self.c.step(0.1)
+        self.h.add(utc - 20, "20 ms before the sample", mono)     # the analytics sample falls between two pictures
+        self.h.add(utc + 47, "47 ms after it", mono + 0.067)
+        self.pub.watch_feed(self.s, doc(utc, PERSON), mono + 0.5, self.h)
+        self.join()
+        self.assertEqual((self.encoded, self.lines("wake")[0]["seen_utc_ms"], self.lines("look")[0]["frame_utc_ms"]),
+                         (["20 ms before the sample"], utc, utc - 20))
+
+    def test_the_pinned_frame_survives_the_connection_that_decoded_it(self):
+        self.arm()
+        self.gate.clear()
+        self.arrive("f1")
+        self.h.frames.clear()                                 # that connection is retired: its history goes
+        new = type("S", (), {"ready": b"y", "w": 1280, "h": 720})()
+        self.assertTrue(self.pub.promote(new))                # a size hand-over while the worker encodes: same watch, same rev
+        self.gate.set()
+        self.join()
+        self.assertEqual((self.encoded, self.files()), (["f1"], ["look-1.png"]))
+
+    def revoked_while_encoding(self, change):
+        opened, real = [], os.open
+        campub.os.open = lambda path, *a, **kw: (opened.append(path), real(path, *a, **kw))[1]
+        try:
+            self.arm()
+            self.gate.clear()
+            self.arrive("f1")
+            self.pub.watch_set(change)
+            self.gate.set()
+            self.join()
+        finally:
+            campub.os.open = real
+        self.assertEqual((self.lines("look"), self.files(), opened), ([], [], []))   # not even a temporary file was created
+
+    def test_a_watch_replaced_while_encoding_publishes_nothing(self):
+        self.revoked_while_encoding({"cls": "Human", "rect": None, "rev": 2, "look": True})
+
+    def test_look_turned_off_while_encoding_publishes_nothing(self):
+        self.revoked_while_encoding({"cls": "Human", "rect": None, "rev": 1})
+
+    def test_a_watch_removed_while_encoding_publishes_nothing(self):
+        self.revoked_while_encoding(None)
+
+    def test_a_watch_removed_while_the_file_is_being_written_deletes_it_at_once(self):
+        import threading
+        writing, go, real = threading.Event(), threading.Event(), os.fdopen
+        def fdopen(fd, mode):
+            f = real(fd, mode)
+            class Slow:
+                def __enter__(s): return s
+                def __exit__(s, *a): f.close()
+                def write(s, data):
+                    f.write(data[:2]); f.flush()
+                    writing.set()
+                    go.wait(5)
+                    f.write(data[2:])
+            return Slow()
+        campub.os.fdopen = fdopen
+        try:
+            self.arm()
+            self.arrive("f1")
+            self.assertTrue(writing.wait(5))
+            self.assertEqual(self.files(), ["look-1.png.tmp"])
+            self.pub.watch_set(None)
+            self.assertEqual(self.files(), [])                # gone while its writer still holds it open
+            go.set()
+            self.join()
+        finally:
+            go.set()
+            campub.os.fdopen = real
+        self.assertEqual((self.lines("look"), self.files(), self.pub.look_tmp), ([], [], None))
+
+    def larger(self, w, h):
+        self.pub.encode = lambda frame: (b"PNG", w, h)        # more than the 640x360 the camera was asked for
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        (look,) = self.lines("look")
+        self.assertIn("larger than the 640x360 tile", look["failed"])
+        self.assertEqual(self.files(), [])
+
+    def test_a_picture_one_pixel_too_wide_is_not_written(self):
+        self.larger(641, 360)
+
+    def test_a_picture_one_pixel_too_tall_is_not_written(self):
+        self.larger(640, 361)
+
+    def test_a_picture_too_large_both_ways_is_not_written(self):
+        self.larger(1920, 1080)
+
+    def test_ending_looks_stops_a_pending_one_and_removes_the_frame(self):
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        for dt in [0.1] + [1.0] * int(R):
+            mono, utc = self.c.step(dt)
+            self.pub.watch_feed(self.s, doc(utc), mono, self.h)
+        self.gate.clear()
+        self.arrive("f2")                                     # wake 2 is encoding
+        self.pub.look_end()                                   # the first thing a stopping publisher does, before its streams are joined
+        self.assertEqual(self.files(), [])
+        self.gate.set()
+        self.join()
+        self.assertEqual((self.files(), [l["n"] for l in self.lines("look")]), ([], [1]))
+
+    def test_a_deletion_that_comes_due_during_a_write_fails_that_look(self):
+        import threading
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        for dt in [0.1] + [1.0] * int(R):
+            mono, utc = self.c.step(dt)
+            self.pub.watch_feed(self.s, doc(utc), mono, self.h)
+        writing, go, real_fdopen, real_unlink = threading.Event(), threading.Event(), os.fdopen, os.unlink
+        def fdopen(fd, mode):
+            f = real_fdopen(fd, mode)
+            class Slow:
+                def __enter__(s): return s
+                def __exit__(s, *a): f.close()
+                def write(s, data):
+                    writing.set()
+                    go.wait(5)
+                    f.write(data)
+            return Slow()
+        def unlink(path):
+            if path.endswith("look-1.png"):
+                raise PermissionError(13, "Permission denied")
+            real_unlink(path)
+        campub.os.fdopen = fdopen
+        try:
+            self.arrive("f2")
+            self.assertTrue(writing.wait(5))                  # wake 2's file is open and being written
+            written = self.pub.look_file[1]
+            real_mono = campub.time.monotonic
+            campub.os.unlink = unlink
+            campub.time.monotonic = lambda: written + campub.LOOK_FILE_S + 0.01
+            try:
+                self.pub.watch_tick()                         # look-1 expires now and cannot be deleted
+            finally:
+                campub.time.monotonic = real_mono
+            go.set()
+            self.join()
+            self.assertEqual(self.files(), ["look-1.png"])    # never two final files
+            self.assertEqual(self.lines("look")[-1], {"n": 2, "rev": 1, "failed": "an earlier look frame could not be deleted"})
+        finally:
+            go.set()
+            campub.os.fdopen, campub.os.unlink = real_fdopen, real_unlink
+        self.pub.watch_tick()
+        self.assertEqual(self.files(), [])
+
+    def test_a_watch_change_deletes_the_published_frame(self):
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        self.assertEqual(self.files(), ["look-1.png"])
+        self.pub.watch_set(None)
+        self.assertEqual((self.files(), self.pub.look_file), ([], None))
+
+    def test_stop_while_a_look_is_pending_publishes_nothing(self):
+        self.arm()
+        self.gate.clear()
+        self.arrive("f1")
+        self.pub.cleanup()                                    # exit: the watch spec is still the same rev with look on
+        self.gate.set()
+        self.join()
+        self.assertEqual((self.lines("look"), self.files()), ([], []))
+
+    def test_stop_deletes_the_published_frame(self):
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        self.pub.cleanup()
+        self.assertEqual(self.files(), [])
+
+    def test_a_wake_while_the_worker_is_busy_fails_at_once(self):
+        self.arm()
+        self.gate.clear()
+        self.arrive("f1")
+        for dt in [0.1] + [1.0] * int(R):                     # the person leaves; ten seconds later another arrives
+            mono, utc = self.c.step(dt)
+            self.pub.watch_feed(self.s, doc(utc), mono, self.h)
+        self.arrive("f2")
+        self.assertEqual(self.lines("look"), [{"n": 2, "rev": 1, "failed": "busy"}])
+        self.assertEqual(self.pub.watch.stats(True)["last"]["look"], {"n": 2, "rev": 1, "failed": "busy"})
+        self.gate.set()
+        self.join()
+        self.assertEqual((self.encoded, self.files()), (["f1"], ["look-1.png"]))
+        self.assertEqual(self.pub.watch.stats(True)["last"]["look"], {"n": 2, "rev": 1, "failed": "busy"})   # wake 1's file landing does not overwrite wake 2's outcome
+        self.assertEqual(self.lines("look")[-1]["n"], 1)
+
+    def test_the_next_look_replaces_the_file(self):
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        for dt in [0.1] + [1.0] * int(R):
+            mono, utc = self.c.step(dt)
+            self.pub.watch_feed(self.s, doc(utc), mono, self.h)
+        self.arrive("f2")
+        self.join()
+        self.assertEqual(self.files(), ["look-2.png"])        # one file at most
+
+    def test_an_encode_error_fails_the_look_and_leaves_no_file(self):
+        self.arm()
+        self.arrive("bad")
+        self.join()
+        (look,) = self.lines("look")
+        self.assertEqual((look["n"], look["failed"]), (1, "ValueError: no such picture"))
+        self.assertEqual(self.files(), [])
+
+    def test_a_write_that_fails_part_way_leaves_no_temporary_file(self):
+        self.arm()
+        real = os.fdopen
+        def fdopen(fd, mode):
+            f = real(fd, mode)
+            class Half:
+                def __enter__(s): return s
+                def __exit__(s, *a): f.close()
+                def write(s, data):
+                    f.write(data[:2])
+                    raise OSError(28, "No space left on device")
+            return Half()
+        campub.os.fdopen = fdopen
+        try:
+            self.arrive("f1")
+            self.join()
+        finally:
+            campub.os.fdopen = real
+        (look,) = self.lines("look")
+        self.assertIn("No space left", look["failed"])
+        self.assertEqual(self.files(), [])
+
+    def test_an_old_frame_that_cannot_be_deleted_fails_the_new_look(self):
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        for dt in [0.1] + [1.0] * int(R):
+            mono, utc = self.c.step(dt)
+            self.pub.watch_feed(self.s, doc(utc), mono, self.h)
+        real = os.unlink
+        def unlink(path):
+            if path.endswith("look-1.png"):
+                raise PermissionError(13, "Permission denied")
+            real(path)
+        campub.os.unlink = unlink
+        try:
+            self.arrive("f2")
+            self.join()
+            self.assertEqual(self.lines("look")[-1], {"n": 2, "rev": 1, "failed": "the previous look frame could not be deleted"})
+            self.assertEqual(self.files(), ["look-1.png"])    # never a second final file, and no temporary one
+            for dt in [0.1] + [1.0] * int(R):
+                mono, utc = self.c.step(dt)
+                self.pub.watch_feed(self.s, doc(utc), mono, self.h)
+            opened, real_open = [], os.open
+            campub.os.open = lambda path, *a, **kw: (opened.append(path), real_open(path, *a, **kw))[1]
+            try:
+                self.arrive("f3")                             # while that file is still waiting to be deleted, nothing new is staged
+                self.join()
+            finally:
+                campub.os.open = real_open
+            self.assertEqual(opened, [])                      # not even a temporary file
+            self.assertEqual(self.lines("look")[-1], {"n": 3, "rev": 1, "failed": "an earlier look frame could not be deleted"})
+            self.assertEqual(self.files(), ["look-1.png"])
+            self.pub.watch_tick()                             # still failing
+            self.assertEqual(self.files(), ["look-1.png"])
+        finally:
+            campub.os.unlink = real
+        self.pub.watch_tick()                                 # the next tick after the disk recovers
+        self.assertEqual((self.files(), self.pub.look_trash), ([], set()))
+
+    def test_a_revoked_frame_that_cannot_be_deleted_is_retried_on_the_next_tick(self):
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        real = os.unlink
+        def unlink(path):
+            raise PermissionError(13, "Permission denied")
+        campub.os.unlink = unlink
+        try:
+            self.pub.watch_set(None)
+        finally:
+            campub.os.unlink = real
+        self.assertEqual((self.files(), self.pub.look_file), (["look-1.png"], None))
+        self.pub.watch_tick()
+        self.assertEqual(self.files(), [])
+
+    def test_the_frame_is_deleted_thirty_seconds_after_it_was_written(self):
+        self.arm()
+        self.arrive("f1")
+        self.join()
+        written = self.pub.look_file[1]
+        real = campub.time.monotonic
+        try:
+            campub.time.monotonic = lambda: written + campub.LOOK_FILE_S
+            self.pub.watch_tick()
+            self.assertEqual(self.files(), ["look-1.png"])
+            campub.time.monotonic = lambda: written + campub.LOOK_FILE_S + 0.01
+            self.pub.watch_tick()                             # the watch is still armed and has not woken again
+            self.assertEqual((self.files(), self.pub.look_file), ([], None))
+        finally:
+            campub.time.monotonic = real
+        self.assertEqual(campub.LOOK_FILE_S, 30.0)
+
+    def test_a_stream_that_is_not_the_owner_pins_nothing(self):
+        self.arm()
+        other = type("S", (), {"ready": b"y", "w": 640, "h": 360})()
+        mono, utc = self.c.step(0.1)
+        self.h.add(utc, "f1", mono)
+        self.pub.watch_feed(other, doc(utc, PERSON), mono, self.h)
+        self.assertEqual((self.lines("wake"), self.pub.look_worker), ([], None))
+
+    def test_png_is_the_picture_row_by_row(self):
+        import struct, zlib
+        class Plane(bytes):
+            line_size = 8                                     # two RGB pixels and two bytes of padding per row
+        class Pic:
+            width, height = 2, 2
+            planes = [Plane(bytes(range(16)))]
+        class Frame:
+            def reformat(self, format):
+                assert format == "rgb24"
+                return Pic()
+        data, w, h = campub.look_png(Frame())
+        self.assertEqual((w, h, data[:8]), (2, 2, b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(struct.unpack(">IIBBBBB", data[16:29]), (2, 2, 8, 2, 0, 0, 0))
+        idat = data[data.index(b"IDAT") + 4:data.index(b"IEND") - 8]
+        self.assertEqual(zlib.decompress(idat), b"\x00" + bytes(range(6)) + b"\x00" + bytes(range(8, 14)))
+
+
+class StopRequest(unittest.TestCase):
+    """The mod ends a publisher by asking it to: `{"stop": true}` in its control file."""
+
+    def test_the_control_file_can_ask_the_publisher_to_stop(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ctl.json")
+            want = campub.Want(("off", 640, 360))
+            c = campub.Control(path, want)
+            try:
+                for body in ('{"stop": 1}', '{"stop": "true"}', '{"boxes": "off", "size": "640x360", "stop": false}'):
+                    with open(path, "w") as f:
+                        f.write(body)
+                    c.poll()
+                    self.assertFalse(campub.stop.is_set(), body)   # only the JSON value true
+                with open(path, "w") as f:
+                    f.write('{"stop": true}')
+                self.assertFalse(c.poll())
+                self.assertTrue(campub.stop.is_set())
+            finally:
+                campub.stop.clear()
+
+    @unittest.skipUnless(importlib.util.find_spec("av"), "needs PyAV, as the publisher does")
+    def test_a_real_publisher_asked_to_stop_exits_by_itself_and_leaves_nothing(self):
+        """A child process, no camera: the registry names this machine, where nothing listens on 554."""
+        import json, subprocess, sys, tempfile, threading, time
+        with tempfile.TemporaryDirectory() as d:
+            reg = os.path.join(d, "cameras.json")
+            with open(reg, "w") as f:
+                json.dump({"none": {"base": "http://127.0.0.1", "user": "u", "credKey": "k"}}, f)
+            env = dict(os.environ, VIGIL_CAMERAS_JSON=reg, VIGIL_CRED_CMD="echo")
+            p = subprocess.Popen([sys.executable, campub.__file__, "--camera", "none"], stdout=subprocess.PIPE, text=True, env=env)
+            limit = 2 * campub.TICK_S + campub.TCP_CONNECT_S + 2 * campub.TICK_S + 1
+            killed = []
+            watchdog = threading.Timer(limit + 5, lambda: (killed.append(1), p.kill()))   # a publisher that ignores the request must not hang the suite
+            watchdog.start()
+            try:
+                first = json.loads(p.stdout.readline())
+                self.assertEqual((first["state"], first["pid"]), ("starting", p.pid))   # which process it is, before anything else
+                ctl = first["ctl"]
+                with open(ctl, "w") as f:
+                    f.write('{"stop": true}')
+                t0 = time.monotonic()
+                p.stdout.read()                               # to the end of its output: nobody signals it
+                code = p.wait(10)
+            finally:
+                watchdog.cancel()
+                if p.poll() is None:
+                    p.kill()
+            self.assertEqual((killed, code), ([], 0))         # it ended itself; the end of its output was its exit
+            self.assertFalse(os.path.exists(os.path.dirname(ctl)))   # its directory went with it
+            self.assertLess(time.monotonic() - t0, limit)
+
+
+class StreamLoop(unittest.TestCase):
+    """One played connection through RtspStream.body: what the loop itself hands the look history. No camera, no
+    decoder: the RTSP session, the clock and PyAV are stand-ins; the depacketizer and the loop are the real ones."""
+
+    SDP = "v=0\r\nm=video 0 RTP/AVP 96\r\na=control:trackID=1\r\n"
+
+    def packet(self, seq, cap_ms):
+        import struct
+        ext = struct.pack(">HHIII", 0xABAC, 3, campub.NTP_EPOCH + cap_ms // 1000, (cap_ms % 1000) * 2**32 // 1000 + 1, 0)
+        return bytes([0x90, 0x80 | 96]) + seq.to_bytes(2, "big") + bytes(8) + ext + bytes([0x65]) + bytes(20)
+
+    def test_the_loop_keeps_pictures_only_for_a_look_watch_and_drops_them_when_the_connection_ends(self):
+        import socket, types
+        test, seen, clock = self, [], [100.0]
+        def mono():
+            clock[0] += 0.001
+            return clock[0]
+
+        class Plane(bytes):
+            line_size = 640 * 3
+
+        class Frame:
+            def __init__(self, pts, width, height):
+                self.pts, self.width, self.height = pts, width, height
+            def reformat(self, width, height, format):
+                return types.SimpleNamespace(planes=[Plane(bytes(width * height * 3))])
+
+        sizes = [(640, 360)]
+        class Ctx:
+            flags, thread_type = 0, None
+            def decode(self, pkt):
+                return [Frame(pkt.pts, *sizes[0])]
+
+        av = types.SimpleNamespace(
+            CodecContext=types.SimpleNamespace(create=lambda *a: Ctx()),
+            codec=types.SimpleNamespace(context=types.SimpleNamespace(Flags=types.SimpleNamespace(low_delay=0))),
+            Packet=lambda au: types.SimpleNamespace(pts=None, dts=None),
+            error=types.SimpleNamespace(InvalidDataError=type("InvalidDataError", (Exception,), {})))
+
+        def video(seq, cap):
+            return lambda: ("rtp", 0, self.packet(seq, cap))
+        def idle():
+            raise socket.timeout()
+        def watch(spec):
+            def step():
+                stream.want.watch = spec
+                raise socket.timeout()
+            return step
+        def wait(seconds):
+            def step():
+                clock[0] += seconds
+                raise socket.timeout()
+            return step
+        def size(w, h):
+            def step():
+                sizes[0] = (w, h)
+                raise socket.timeout()
+            return step
+        def drop():
+            stream.stop_flag = True
+            raise campub.RtspError("the camera hung up")
+        plain = {"cls": "Human", "rect": None, "rev": 1}
+        script = [video(1, 1_000_000), video(2, 1_000_067), idle,                # no watch: nothing kept
+                  watch(plain), video(3, 1_000_133), idle,                        # a plain watch: nothing kept
+                  watch(LOOK), video(4, 1_000_200), video(5, 1_000_267), idle,    # a look watch: kept
+                  wait(campub.HOLD_CAP_S + 0.1), idle,                            # a second with no picture: released on an idle pass
+                  video(6, 1_002_000), size(641, 360), video(7, 1_002_067), size(640, 360),   # one kept, then a picture wider than the tile: not kept
+                  watch(plain), idle,                                             # look withdrawn: dropped
+                  watch(LOOK), video(8, 1_002_133), idle, drop]                   # kept again, then the connection ends
+
+        connections = []
+        class Rtsp:
+            def __init__(self, *a):
+                connections.append(1)
+                if len(connections) > 1:
+                    stream.stop_flag = True                   # the script is one connection: a second one ends the test, and fails it below
+            def request(self, method, url, extra=()): return "RTSP/1.0 200 OK", test.SDP
+            def setup(self, control, channel): pass
+            def play(self, url): pass
+            def keepalive(self, url): pass
+            def answered(self, head): pass
+            def close(self): pass
+            def read(self, timeout):
+                seen.append(len(stream.history.frames))       # what the pass before this read left in the history
+                return script.pop(0)()
+
+        old = campub.Rtsp, campub.password, campub.time, campub.emit
+        campub.Rtsp, campub.password, campub.emit = Rtsp, (lambda cam, stopping=None: "pw"), (lambda **kv: None)
+        campub.time = types.SimpleNamespace(monotonic=mono, time=__import__("time").time, sleep=lambda s: None)
+        try:
+            pub = campub.Publisher(0)
+            pub._publish = lambda *a: True
+            a = types.SimpleNamespace(tile=0, camera="cam", fps=15)
+            stream = campub.RtspStream(a, {"base": "http://camera", "user": "u", "credKey": "k"}, campub.Want(("off", 640, 360)), pub, 640, 360, av=av)
+            pub.owner = stream
+            stream.body()
+        finally:
+            campub.Rtsp, campub.password, campub.time, campub.emit = old
+        self.assertEqual((script, len(connections)), ([], 1))
+        #                 v1 v2 idle | plain v3 idle | look v4 v5 idle | wait idle | v6 wider v7 back  | plain idle | look v8 idle drop
+        self.assertEqual(seen, [0, 0, 0,    0, 0, 0,     0, 0, 1, 2,      2, 0,       0, 1, 1, 1,         1, 0,         0, 0, 1, 1])
+        self.assertEqual(len(stream.history.frames), 0)       # the dropped connection's pictures are gone before the backoff
 
 
 if __name__ == "__main__":
