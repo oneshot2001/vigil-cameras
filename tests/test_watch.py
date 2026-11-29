@@ -1,4 +1,5 @@
 """Watch logic, no cameras: python3 -m unittest tests/test_watch.py"""
+import hashlib
 import importlib.util
 import os
 import unittest
@@ -405,12 +406,14 @@ class NeonFixes(unittest.TestCase):
             b.close()
         self.assertLess(time.monotonic() - t0, 2.0)
 
-    def _scripted(self, chunks, budget):
+    def _scripted(self, chunks, budget, sent=None):
         """A request whose socket returns `chunks` in order, each recv taking 0.1 s of a fake clock."""
         import socket, types, time
         clock = [0.0]
         class Sock:
-            def sendall(self, data): pass
+            def sendall(self, data):
+                if sent is not None:
+                    sent.append(data.decode())
             def recv(self, n):
                 clock[0] += 0.1
                 return chunks.pop(0) if chunks else b""
@@ -447,6 +450,218 @@ class ArmedDuringHold(unittest.TestCase):
             w.feed(doc(utc, *objs), mono)
         self.assertIsNotNone(w.arrival)                       # 0.55 s into a qualifying arrival, before the 1 s hold
         self.assertTrue(w.stats(True, c.mono)["armed"])
+
+
+class StaleNonce(unittest.TestCase):
+    """A keepalive answered 401 with a new digest challenge (the P3285's nonce goes stale 120 s into a session)."""
+    OK = "RTSP/1.0 200 OK\r\nCSeq: %d\r\n\r\n"
+
+    def stale(self, cseq, nonce, params='realm="r", nonce="%s", stale=TRUE', header="WWW-Authenticate", reason="Unauthorized"):
+        return f"RTSP/1.0 401 {reason}\r\nCSeq: {cseq}\r\n{header}: Digest {params % nonce}\r\n\r\n"
+
+    def rtsp(self):
+        sent = []
+        class Sock:
+            def sendall(self, data): sent.append(data.decode())
+        r = campub.Rtsp.__new__(campub.Rtsp)
+        r.user, r.pw, r.sock, r.cseq, r.session, r.auth = "u", "p", Sock(), 0, "s", ("r", "old")
+        r.keepalive_method, r.keepalive_url, r.timeout_s, r.out, r.sched = "GET_PARAMETER", None, 60, {}, 0
+        r.keepalive_at = -1.0   # due now
+        return r, sent
+
+    def due(self, r):
+        r.keepalive_at = -1.0
+        r.keepalive("rtsp://x/")
+
+    def test_new_nonce_is_answered_in_place_of_the_next_keepalive(self):
+        r, sent = self.rtsp()
+        self.due(r)
+        r.keepalive_at = -1.0                                 # the 401 lands just as the next keepalive falls due
+        r.answered(self.stale(1, "new"))
+        self.assertEqual(len(sent), 2)
+        self.assertIn('nonce="new"', sent[1])
+        self.assertIn('realm="r"', sent[1])
+        self.assertIn("GET_PARAMETER rtsp://x/", sent[1])
+        r.keepalive("rtsp://x/")                              # the answer took this interval's place: nothing beside it
+        self.assertEqual(len(sent), 2)
+        r.answered(self.OK % 2)
+        self.due(r)                                           # two minutes later, a scheduled keepalive goes stale again
+        r.answered(self.stale(3, "newer"))
+        self.assertEqual(len(sent), 4)
+        self.assertIn('nonce="newer"', sent[3])
+
+    def test_a_401_to_the_answer_reconnects(self):
+        for reason in ("Unauthorized", "Expected 200 OK"):    # the status is the number, whatever the reason phrase says
+            with self.subTest(reason):
+                r, sent = self.rtsp()
+                self.due(r)
+                r.answered(self.stale(1, "new"))
+                with self.assertRaises(campub.RtspError):
+                    r.answered(self.stale(2, "newer", reason=reason))
+                self.assertEqual(len(sent), 2)
+
+    def test_a_scheduled_keepalive_sent_before_the_answers_200(self):
+        r, sent = self.rtsp()
+        self.due(r)
+        r.answered(self.stale(1, "new"))                      # 2 = the answer
+        self.due(r)                                           # 3 goes out before 2's reply is in
+        r.answered(self.OK % 2)
+        r.answered(self.stale(3, "newer"))                    # 3 has its own right to one answer
+        self.assertEqual(len(sent), 4)
+        self.assertIn('nonce="newer"', sent[3])
+
+    def test_one_re_send_at_a_time(self):
+        r, sent = self.rtsp()
+        self.due(r)
+        self.due(r)
+        r.answered(self.stale(1, "new"))                      # 3 = the answer, not yet answered itself
+        with self.assertRaises(campub.RtspError):
+            r.answered(self.stale(2, "newer"))
+        self.assertEqual(len(sent), 3)
+
+    def test_a_request_is_judged_by_the_nonce_it_went_out_under(self):
+        r, sent = self.rtsp()
+        self.due(r)
+        self.due(r)                                           # 1 and 2 both went out under "old"
+        r.answered(self.stale(1, "new"))                      # 3 = the answer to 1
+        r.answered(self.OK % 3)
+        r.answered(self.stale(2, "new"))                      # the session's nonce is already "new"; request 2 never used it
+        self.assertEqual(len(sent), 4)
+        self.assertIn('nonce="new"', sent[3])
+
+    def test_a_reply_with_an_unrelated_folded_header_still_retires_its_request(self):
+        folded = "RTSP/1.0 200 OK\r\nCSeq: %d\r\nX-Note: one\r\n two\r\n\r\n"
+        r, sent = self.rtsp()
+        self.due(r)
+        r.answered(self.stale(1, "new"))                      # 2 = the answer
+        r.answered(folded % 2)
+        self.assertEqual(r.out, {})
+        self.due(r)
+        r.answered(self.stale(3, "newer"))                    # no re-send is pending, so the next expiry is answered
+        self.assertEqual(len(sent), 4)
+        r.answered(self.OK % 4)
+        self.due(r)
+        r.answered(folded % 5)
+        with self.assertRaises(campub.RtspError):
+            r.answered(self.stale(5, "newest"))               # a second response to a finished request
+        self.assertEqual(len(sent), 5)
+
+    def test_the_re_send_stays_known_until_it_is_answered(self):
+        for cseq in ("2", "0" * 4301 + "2"):
+            with self.subTest(len(cseq)):
+                r, sent = self.rtsp()
+                self.due(r)
+                r.answered(self.stale(1, "new"))              # 2 = the answer
+                self.due(r)
+                self.due(r)                                   # two scheduled keepalives later, 2 is still unanswered
+                self.assertIn(2, r.out)
+                with self.assertRaises(campub.RtspError):
+                    r.answered(self.stale(2, "newer", reason="Expected 200 OK").replace("CSeq: 2\r\n", f"CSeq: {cseq}\r\n"))
+                self.assertEqual(len(sent), 4)
+
+    def test_each_request_is_answered_once(self):
+        r, sent = self.rtsp()
+        self.due(r)
+        r.answered(self.OK % 1)
+        with self.assertRaises(campub.RtspError):
+            r.answered(self.stale(1, "new"))                  # a second response to a finished request
+        self.assertEqual(len(sent), 1)
+
+    def test_challenge_parameters_are_read_whole(self):
+        r, sent = self.rtsp()
+        self.due(r)
+        r.answered(self.stale(1, "new", params='Realm="r", Nonce="%s", algorithm=MD5, opaque="stale=false", Stale="true"'))
+        self.assertEqual(len(sent), 2)
+        self.assertIn('nonce="new"', sent[1])
+
+    def test_anything_but_a_stale_challenge_for_a_waiting_keepalive_reconnects(self):
+        cases = {"same nonce": self.stale(1, "old"), "empty nonce": self.stale(1, ""), "no challenge": "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\n\r\n",
+                 "stale=FALSE": self.stale(1, "new", params='realm="r", nonce="%s", stale=FALSE'),
+                 "no stale": self.stale(1, "new", params='realm="r", nonce="%s", algorithm="MD5"'),
+                 "stale only inside another value": self.stale(1, "new", params='realm="r", nonce="%s", opaque="stale=true", stale=false'),
+                 "stale named twice": self.stale(1, "new", params='realm="r", nonce="%s", stale=false, stale=true'),
+                 "new realm": self.stale(1, "new", params='realm="other", nonce="%s", stale=TRUE'),
+                 "another algorithm": self.stale(1, "new", params='realm="r", nonce="%s", stale=TRUE, algorithm=SHA-256'),
+                 "challenge in another header": self.stale(1, "new", header="X-Info"),
+                 "another request's 401": self.stale(7, "new"), "no CSeq": self.stale(1, "new").replace("CSeq: 1\r\n", ""),
+                 "Digest then Basic on one line": self.stale(1, "new", params='realm="r", nonce="%s", stale=TRUE, Basic realm="r"'),
+                 "an empty unquoted value": self.stale(1, "new", params='realm="r", nonce="%s", stale=TRUE, vendor='),
+                 "an escape in a quoted value": self.stale(1, "new", params='realm="r", nonce="%s\\\\x", stale=TRUE'),
+                 "a line break in a quoted value": self.stale(1, "new", params='realm="r", nonce="%s\nX-Injected: 1", stale=TRUE'),
+                 "a CSeq only on a continuation line": self.stale(1, "new").replace("CSeq: 1\r\n", "X-Note: ok\r\n CSeq: 1\r\n"),
+                 "a challenge continued on the next line": self.stale(1, "new", params='realm="r", nonce="%s", stale=TRUE,\r\n algorithm=SHA-256'),
+                 "a CSeq continued on the next line": self.stale(1, "new").replace("CSeq: 1\r\n", "CSeq: 1\r\n 2\r\n"),
+                 "an unrelated folded header": self.stale(1, "new").replace("CSeq: 1\r\n", "CSeq: 1\r\nX-Note: one\r\n two\r\n"),
+                 "a space before the challenge colon": self.stale(1, "new", header="WWW-Authenticate "),
+                 "a space before the CSeq colon": self.stale(1, "new").replace("CSeq: 1\r\n", "CSeq : 1\r\n"),
+                 "a second CSeq": self.stale(1, "new").replace("CSeq: 1\r\n", "CSeq: 1\r\nCSeq: 9\r\n"),
+                 "a CSeq that is not a number": self.stale(1, "new").replace("CSeq: 1\r\n", "CSeq: 1 1\r\n"),
+                 "no commas between parameters": self.stale(1, "new", params='realm="r" nonce="%s" stale=TRUE'),
+                 "a signed CSeq": self.stale(1, "new").replace("CSeq: 1\r\n", "CSeq: +1\r\n"),
+                 "a 500 that mentions 401": self.stale(1, "new", reason="x").replace(" 401 x", " 500 was 401 x"),
+                 "a CSeq too long to convert": self.stale(1, "new").replace("CSeq: 1\r\n", "CSeq: " + "1" * 5000 + "\r\n")}
+        for name, head in cases.items():
+            with self.subTest(name):
+                r, sent = self.rtsp()
+                self.due(r)
+                with self.assertRaises(campub.RtspError):
+                    r.answered(head)
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(r.auth, ("r", "old"))
+
+    def test_a_401_before_any_keepalive_reconnects(self):
+        r, sent = self.rtsp()
+        with self.assertRaises(campub.RtspError):
+            r.answered(self.stale(0, "new"))
+        self.assertEqual(sent, [])
+
+    def test_unanswered_keepalives_are_forgotten(self):
+        r, sent = self.rtsp()
+        for _ in range(50):
+            self.due(r)
+        self.assertEqual(sorted(r.out), [49, 50])             # the previous scheduled keepalive and the new one
+        r.answered(self.OK % 3)                               # a late 200 to a forgotten one changes nothing
+        self.assertEqual(sorted(r.out), [49, 50])
+
+    def test_an_unreadable_response_consumes_nothing(self):
+        r, sent = self.rtsp()
+        self.due(r)
+        with self.assertRaises(campub.RtspError):
+            r.answered(self.stale(1, "new").replace("CSeq: 1\r\n", "CSeq: 1\r\nCSeq: 9\r\n"))
+        self.assertEqual(sorted(r.out), [1])                  # request 1 is still waiting for its one answer
+        r.answered("RTSP/1.0 200 OK\r\nCSeq: 1\r\n 2\r\n\r\n")   # the value continues on the next line: not request 1's CSeq
+        self.assertEqual(sorted(r.out), [1])
+
+    def test_token_parameters_and_a_second_challenge_header(self):
+        r, sent = self.rtsp()
+        self.due(r)
+        head = self.stale(1, "new", params='realm="r", nonce="%s", vendor.version=1, stale=TRUE').replace(
+            "WWW-Authenticate", 'WWW-Authenticate: Basic realm="r"\r\nWWW-Authenticate: Digest realm="r", nonce="n256", stale=TRUE, algorithm=SHA-256\r\nWWW-Authenticate')
+        r.answered(head)                                      # Basic and SHA-256 on their own lines are passed over
+        self.assertEqual(len(sent), 2)
+        self.assertIn('nonce="new"', sent[1])
+
+    def test_setup_is_v0_5_3(self):
+        """Setup reads its challenge as v0.5.3 did; the strict reading is only for the mid-session 401."""
+        ok = b"RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"
+        for params in ('realm="r", nonce="n", Basic realm="r"', 'realm="r", nonce="n", vendor.version=1', 'realm="r", nonce="n", vendor='):
+            with self.subTest(params):
+                ch = b"RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Digest " + params.encode() + b"\r\n\r\n"
+                sent = []
+                head, _ = NeonFixes._scripted(self, [ch, ok], 0.5, sent)
+                self.assertIn(" 200 ", head)
+                ha1, ha2 = hashlib.md5(b"u:r:p").hexdigest(), hashlib.md5(b"DESCRIBE:rtsp://x/").hexdigest()
+                response = hashlib.md5(f"{ha1}:n:{ha2}".encode()).hexdigest()
+                first = "DESCRIBE rtsp://x/ RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: vigil-cameras\r\n"   # the v0.5.3 wire bytes
+                self.assertEqual(sent, [first % 1 + "\r\n", first % 2 +
+                                        f'Authorization: Digest username="u", realm="r", nonce="n", uri="rtsp://x/", response="{response}"\r\n\r\n'])
+
+    def test_a_401_on_a_session_that_never_authenticated_reconnects(self):
+        r, sent = self.rtsp()
+        r.auth = None
+        self.due(r)
+        with self.assertRaises(campub.RtspError):
+            r.answered(self.stale(1, "new"))
 
 
 if __name__ == "__main__":

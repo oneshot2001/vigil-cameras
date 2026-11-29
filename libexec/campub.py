@@ -443,6 +443,34 @@ def md5(s):
     return hashlib.md5(s.encode()).hexdigest()
 
 
+_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"   # RFC 7230 token
+_PARAM = re.compile(rf'[ \t]*({_TOKEN})[ \t]*=[ \t]*(?:"([^"\\\x00-\x1f\x7f]*)"|({_TOKEN}))[ \t]*(?:,|\Z)')
+
+
+def stale_challenge(head):
+    """Mid-session only; setup reads its challenge as it always has. The parameters (names lower-cased) of the first
+    `WWW-Authenticate` header that is one MD5 Digest challenge and nothing else, or None. Whatever this cannot read
+    whole is not a challenge it answers, and the caller reconnects as before: a second scheme on the line, a name
+    twice, an empty unquoted value, a control character or a backslash in a quoted value (an escape would have to be
+    undone for the digest and redone for the header). The caller has already refused a head with a folded line."""
+    for line in head.split("\r\n")[1:]:
+        name, _, value = line.partition(":")
+        value = value.strip(" \t")
+        if name.lower() != "www-authenticate" or value[:7].lower() != "digest ":
+            continue
+        out, pos = {}, 6
+        while out is not None and pos < len(value):
+            m = _PARAM.match(value, pos)
+            if not m or m.group(1).lower() in out:
+                out = None
+            else:
+                out[m.group(1).lower()] = m.group(2) if m.group(2) is not None else m.group(3)
+                pos = m.end()
+        if out and out.get("algorithm", "MD5").upper() == "MD5":
+            return out
+    return None
+
+
 class Rtsp:
     """RTSP/1.0 over one TCP socket, RTP/RTCP interleaved on it (RFC 2326 §10.12), MD5 digest.
     One framed reader serves both the responses and the `$`-framed media."""
@@ -462,6 +490,9 @@ class Rtsp:
         self.timeout_s = 60
         self.keepalive_at = None
         self.keepalive_method = "GET_PARAMETER"
+        self.keepalive_url = None
+        self.out = {}    # keepalives not yet answered: CSeq -> (the nonce it went out under, True if it is itself the answer to a stale 401)
+        self.sched = 0   # CSeq of the last scheduled keepalive
 
     def close(self):
         try:
@@ -572,11 +603,22 @@ class Rtsp:
 
     def keepalive(self, url):
         if self.keepalive_at and time.monotonic() >= self.keepalive_at:
-            self.send(self.keepalive_method, url)   # the response comes back through read(); see answered()
-            self.keepalive_at = time.monotonic() + self.timeout_s / 2
+            # the previous scheduled keepalive stays known, older ones are forgotten; a re-sent one stays until it is answered
+            self.out = {c: v for c, v in self.out.items() if c >= self.sched or v[1]}
+            self.sched = self.cseq + 1
+            self._keepalive(url, False)
+
+    def _keepalive(self, url, retry):
+        self.keepalive_url = url
+        self.send(self.keepalive_method, url)   # the response comes back through read(); see answered()
+        self.out[self.cseq] = (self.auth[1] if self.auth else None, retry)
+        self.keepalive_at = time.monotonic() + self.timeout_s / 2
 
     def answered(self, head):
-        """A response that arrived mid-stream (keepalive). 405/501 → OPTIONS next time; any other failure → reconnect."""
+        """A response that arrived mid-stream (keepalive). 405/501 → OPTIONS next time; any other failure → reconnect.
+        One exception, see _stale: a keepalive refused only because its nonce expired is sent again."""
+        if self._stale(head):
+            return
         status = head.split("\r\n")[0]
         if " 200 " in status:
             return
@@ -584,6 +626,42 @@ class Rtsp:
             self.keepalive_method = "OPTIONS"
             return
         raise RtspError(f"{self.keepalive_method}: {status}")
+
+    def _stale(self, head):
+        """True when `head` is a 401 to a scheduled keepalive still waiting for its answer, whose challenge
+        (stale_challenge) says stale=true and offers, for the realm setup answered, a nonce other than the one that
+        keepalive went out under (the nonce expired: the P3285 does this 120 s into a session); the keepalive has then
+        been sent again under the new nonce, in place of the next scheduled one. A 401 to that second request
+        reconnects, and so does a second expiry while the first re-send is still unanswered. Read strictly: a response
+        is matched to its request only by exactly one CSeq header, all digits and not continued on the next line; a
+        re-send also needs a `401` status code and a head with no folded line at all. Anything else is left to
+        answered()."""
+        lines = head.split("\r\n")
+        folded = [i for i, line in enumerate(lines) if i and line[:1] in (" ", "\t")]   # a continuation belongs to the header above it
+        at = [i for i, line in enumerate(lines) if i and line.partition(":")[0].lower() == "cseq"]
+        if len(at) != 1 or at[0] + 1 in folded:
+            return False
+        cseq = lines[at[0]].partition(":")[2].strip(" \t")
+        if not re.fullmatch(r"[0-9]+", cseq):
+            return False
+        try:
+            n = int(cseq.lstrip("0") or "0")
+        except ValueError:   # more digits than int() converts
+            return False
+        used, retry = self.out.pop(n, (None, False))   # each request is answered once
+        if not re.match(r"RTSP/1\.0 401(?: |\Z)", lines[0]):
+            return False
+        if retry:
+            raise RtspError(f"{self.keepalive_method}: {lines[0]}")
+        if used is None or folded or any(r for _, r in self.out.values()):
+            return False
+        ch = stale_challenge(head)
+        if not (ch and ch.get("realm") == self.auth[0] and ch.get("nonce") and ch["nonce"] != used
+                and ch.get("stale", "").lower() == "true"):
+            return False
+        self.auth = (self.auth[0], ch["nonce"])   # never a new realm: the digest stays tied to the one setup answered
+        self._keepalive(self.keepalive_url, True)
+        return True
 
 
 def rtp_header(pkt):
