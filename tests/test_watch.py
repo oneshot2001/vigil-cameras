@@ -442,6 +442,123 @@ class NeonFixes(unittest.TestCase):
             self._scripted([b"$\x00\x00\x00" + self.OK], budget=0.05)
 
 
+class Caps(unittest.TestCase):
+    """What one camera may make the publisher hold: one access unit, objects per frame, analytics sources."""
+
+    def rtp(self, seq, nal, marker):
+        return bytes([0x80, 96 | (0x80 if marker else 0)]) + seq.to_bytes(2, "big") + bytes(8) + nal
+
+    def test_a_unit_at_the_cap_passes_and_one_byte_more_is_dropped(self):
+        idr = bytes([0x65]) + bytes(95)                       # 96 bytes + the 4-byte start code = 100
+        d = campub.H264Depacketizer(b"", 100)
+        self.assertEqual(len(d.feed(self.rtp(1, idr, True))[0]), 100)
+        d = campub.H264Depacketizer(b"", 99)
+        self.assertIsNone(d.feed(self.rtp(1, idr, True)))
+        self.assertEqual((d.oversize, len(d.au), d.wait_idr), (1, 0, True))
+
+    def test_the_rest_of_a_dropped_unit_is_skipped_and_the_next_idr_starts_again(self):
+        d = campub.H264Depacketizer(b"", 300)
+        self.assertIsNotNone(d.feed(self.rtp(1, bytes([0x65]) + bytes(50), True)))
+        slices = [self.rtp(2 + i, bytes([0x65]) + bytes(150), i == 3) for i in range(4)]   # one IDR in four slices, 620 bytes
+        self.assertEqual([d.feed(pkt) for pkt in slices], [None] * 4)   # dropped at the second slice; the later IDR slices are not a unit
+        self.assertEqual(d.oversize, 1)
+        self.assertIsNone(d.feed(self.rtp(6, bytes([0x41]) + bytes(50), True)))   # a P picture: still waiting for an IDR
+        self.assertIsNotNone(d.feed(self.rtp(7, bytes([0x65]) + bytes(50), True)))
+
+    def test_the_parameter_sets_count_when_they_go_in_front(self):
+        sps, idr = bytes(12), bytes([0x65]) + bytes(95)       # 12 + (4 + 96) = 112 bytes handed to the decoder
+        single = lambda seq: [self.rtp(seq, idr, True)]
+        fu = lambda seq: [self.rtp(seq, bytes([0x7C, 0x85]) + idr[1:50], False), self.rtp(seq + 1, bytes([0x7C, 0x45]) + idr[50:], True)]
+        stap = lambda seq: [self.rtp(seq, bytes([24]) + len(idr).to_bytes(2, "big") + idr, True)]
+        for name, pkts in (("single", single), ("FU-A", fu), ("STAP-A", stap)):
+            with self.subTest(name):
+                d = campub.H264Depacketizer(sps, 111)
+                self.assertEqual([d.feed(pkt) for pkt in pkts(1)][-1], None)
+                self.assertEqual(d.oversize, 1)
+                d = campub.H264Depacketizer(sps, 112)
+                first = [d.feed(pkt) for pkt in pkts(1)][-1]
+                self.assertEqual((len(first[0]), d.oversize), (112, 0))
+                self.assertEqual(len([d.feed(pkt) for pkt in pkts(1 + len(pkts(1)))][-1][0]), 100)   # the next unit, no prefix: 100 bytes
+                seq = 1 + 2 * len(pkts(1))
+                self.assertEqual(len(d.feed(self.rtp(seq, bytes([0x65]) + bytes(107), True))[0]), 112)   # a later IDR may fill the cap by itself
+
+    def test_a_picture_that_gets_no_parameter_sets_is_not_charged_for_them(self):
+        sps, p = bytes(12), bytes([0x41]) + bytes(85)         # 4 + 86 = 90 bytes: under the 100-byte cap, over it with the prefix
+        d = campub.H264Depacketizer(sps, 100)
+        self.assertIsNone(d.feed(self.rtp(1, p, True)))       # a P picture while an IDR is awaited: thrown away, not a size drop
+        self.assertIsNone(d.feed(self.rtp(2, p, False)))      # another, never closed
+        self.assertEqual((d.oversize, d.skip), (0, False))
+        unit, _ = d.feed(self.rtp(4, bytes([0x65, 0]), True))   # after the gap, a small IDR gets through with its prefix
+        self.assertEqual(len(unit), 18)
+        stap = bytes([24]) + b"".join(len(n).to_bytes(2, "big") + n for n in (bytes([0x06]) + bytes(39), bytes([0x65]) + bytes(39)))
+        d = campub.H264Depacketizer(sps, 100)                 # a non-IDR NAL, then an IDR slice: 44 + 44 bytes, 100 with the prefix
+        self.assertEqual(len(d.feed(self.rtp(1, stap, True))[0]), 100)
+        d = campub.H264Depacketizer(sps, 99)                  # one byte less: the IDR slice tips the unit already gathered over
+        self.assertIsNone(d.feed(self.rtp(1, stap, True)))
+        self.assertEqual(d.oversize, 1)
+
+    def test_an_aggregate_is_checked_member_by_member(self):
+        member = bytes([0x65]) + bytes(5)                     # 4 + 6 = 10 bytes in the unit
+        stap = bytes([24]) + b"".join(len(member).to_bytes(2, "big") + member for _ in range(6)) + b"\x00"   # six members, then a truncated one
+        d = campub.H264Depacketizer(b"", 25)
+        grew = []
+        append = d._append
+        d._append = lambda data: (append(data), grew.append(len(d.au)))
+        self.assertIsNone(d.feed(self.rtp(1, stap, False)))
+        self.assertEqual((grew, d.oversize, d.skip), ([10, 20], 1, True))   # dropped at the third member, before the malformed tail is reached
+
+    def test_a_bad_packet_does_not_end_a_size_drop(self):
+        d = campub.H264Depacketizer(b"", 300)
+        d.feed(self.rtp(1, bytes([0x65]) + bytes(50), True))
+        d.feed(self.rtp(2, bytes([0x65]) + bytes(150), False))
+        d.feed(self.rtp(3, bytes([0x65]) + bytes(150), False))                  # over the cap: skipping to the marker
+        with self.assertRaises(ValueError):
+            d.feed(b"\x00")                                                    # not an RTP packet: the stream loop calls drop()
+        d.drop()
+        self.assertEqual((d.skip, d.oversize, d.wait_idr), (True, 1, True))
+        self.assertIsNone(d.feed(self.rtp(5, bytes([0x65]) + bytes(50), True)))   # the dropped unit's last slice is not a new picture
+        self.assertIsNotNone(d.feed(self.rtp(6, bytes([0x65]) + bytes(50), True)))
+
+    def test_a_bad_packet_waits_for_the_next_idr(self):
+        d = campub.H264Depacketizer(b"", 300)
+        self.assertIsNotNone(d.feed(self.rtp(1, bytes([0x65]) + bytes(50), True)))
+        d.feed(self.rtp(2, bytes([0x41]) + bytes(50), False))                   # a P picture under way
+        d.drop()
+        self.assertIsNone(d.feed(self.rtp(3, bytes([0x41]) + bytes(50), True)))   # its tail, and any P picture after it
+        self.assertIsNotNone(d.feed(self.rtp(4, bytes([0x65]) + bytes(50), True)))
+
+    def test_a_unit_that_never_ends_holds_no_more_than_the_cap(self):
+        d = campub.H264Depacketizer(b"", 1000)
+        d.feed(self.rtp(1, bytes([0x7C, 0x85]) + bytes(400), False))            # FU-A start of an IDR
+        for i in range(500):
+            d.feed(self.rtp(2 + i, bytes([0x7C, 0x05]) + bytes(400), False))    # continuations, never a marker
+            self.assertLessEqual(len(d.au), 1000)
+        self.assertEqual(d.oversize, 1)                       # counted once: the rest is the same unit
+
+    def test_objects_past_the_cap_are_not_read(self):
+        ob = lambda i: f'<tt:Object ObjectId="{i}"><tt:Appearance><tt:Shape><tt:BoundingBox left="{i / 1000}" top="0.5" right="0.9" bottom="0.1"/></tt:Shape></tt:Appearance></tt:Object>'
+        doc = ('<tt:MetadataStream xmlns:tt="http://www.onvif.org/ver10/schema"><tt:VideoAnalytics>'
+               '<tt:Frame UtcTime="2026-11-28T00:00:00.000Z">%s</tt:Frame></tt:VideoAnalytics></tt:MetadataStream>')
+        for n in (campub.OBJECTS_MAX, campub.OBJECTS_MAX + 72):
+            (_, _, objs), = campub.parse_metadata((doc % "".join(map(ob, range(n)))).encode())
+            self.assertEqual([o[0] for o in objs], [i / 1000 for i in range(campub.OBJECTS_MAX)])   # the first ones, in document order
+        empty = '<tt:Object ObjectId="x"/>' * campub.OBJECTS_MAX
+        (_, _, objs), = campub.parse_metadata((doc % (empty + ob(1))).encode())
+        self.assertEqual(objs, [])                            # the cap counts objects read, not boxes found
+
+    def test_sources_past_the_cap_are_ignored(self):
+        seen = set()
+        frames = [(str(i), 1000 + i, []) for i in range(campub.SOURCES_MAX + 2)]
+        self.assertEqual(campub.cap_sources(frames, seen), frames[:campub.SOURCES_MAX])
+        self.assertEqual(campub.cap_sources([("0", 2000, []), ("late", 2000, []), ("3", 2001, [])], seen), [("0", 2000, []), ("3", 2001, [])])
+        self.assertEqual(len(seen), campub.SOURCES_MAX)
+        self.assertIsNone(campub.cap_sources([("late", 3000, [])], seen))   # only an ignored source: the caller skips the document
+        self.assertEqual(campub.cap_sources([], seen), [])                  # an empty document is still a document
+
+    def test_the_owners_numbers(self):
+        self.assertEqual((campub.SOURCES_MAX, campub.OBJECTS_MAX), (4, 128))
+
+
 class ArmedDuringHold(unittest.TestCase):
     def test_vehicle_hold_counts_as_armed(self):
         w, c = watch("Vehicle"), Clock()

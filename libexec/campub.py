@@ -63,6 +63,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
+from itertools import islice
 from multiprocessing import shared_memory
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -433,6 +434,10 @@ MIN_PRESENT_S = {"Vehicle": 1.0}   # watch: camera-time a presence must last to 
                                    # 1499 vehicle wakes on one camera were analytics flicker shorter than 1 s; half of real
                                    # person visits on another lasted under 1.6 s, so people are not held
 WATCH_CLASSES = ("Human", "Vehicle")
+# What one camera may make this process hold. The two numbers are the owner's (2026-11-28), set over what the three lab
+# cameras send: exactly one Source value each; at most 29 objects in a frame (a road at morning rush hour, 2026-11-03).
+SOURCES_MAX = 4     # analytics Source values taken per connection; frames from any later one are ignored
+OBJECTS_MAX = 128   # objects read from one analytics frame; the rest of that frame is ignored
 
 
 class RtspError(Exception):
@@ -692,13 +697,36 @@ def rtp_header(pkt):
 
 class H264Depacketizer:
     """RFC 6184 single NAL / STAP-A / FU-A → Annex B access units, closed on the marker bit.
-    Starts at the first IDR; any corruption drops the current unit and waits for the next IDR."""
+    Starts at the first IDR; any corruption drops the current unit and waits for the next IDR.
+    So does a unit that would grow past `au_max` bytes, counting the SDP's parameter sets once it is known they will
+    be put in front of it (an IDR while one is awaited); it is dropped before the bytes that would cross are taken, and the rest of it is skipped up to its
+    marker. The caller passes the size of one raw 4:2:0 picture at the size it asked for. The largest unit the lab
+    cameras sent was 8.7 % of that (2026-11-28). This is a cap chosen with that room, not the standard's: level 4.1,
+    which those cameras signal, allows a 15 fps picture of about 3.1 MB (384 × MaxMBPS ÷ fps ÷ MinCR)."""
 
-    def __init__(self, sps_pps):
+    def __init__(self, sps_pps, au_max):
         self.sps_pps = sps_pps
+        self.au_max = au_max
+        self.oversize = 0          # units dropped for their size
+        self.skip = False          # dropping the rest of one, up to its marker
         self.seq = None
         self.wait_idr = True
         self._reset()
+
+    class Oversize(Exception):
+        pass
+
+    def drop(self):
+        """After a packet that could not be read: the unit in progress is abandoned and the next IDR awaited.
+        A size drop under way stays under way, and the count stays."""
+        self.seq = None
+        self._reset(resync=True)
+
+    def _append(self, data):
+        prefix = len(self.sps_pps) if self.wait_idr and self.has_idr else 0   # this unit will get the parameter sets in front
+        if len(self.au) + len(data) + prefix > self.au_max:
+            raise self.Oversize
+        self.au += data
 
     def _reset(self, resync=False):
         self.au = bytearray()
@@ -713,39 +741,21 @@ class H264Depacketizer:
         if self.seq is not None and seq != (self.seq + 1) & 0xFFFF:
             self._reset(resync=True)
         self.seq = seq
+        if self.skip:
+            self.skip = not m
+            return None
         if self.cap is None:
             self.cap = cap
         d = pkt[p:end]
         if not d:
             return None
-        t = d[0] & 0x1F
-        if 1 <= t <= 23:
-            self.fu = False
-            self._nal(d)
-        elif t == 24:                        # STAP-A
-            self.fu = False
-            i = 1
-            while i < len(d):
-                if i + 2 > len(d):
-                    return self._reset(resync=True)
-                n = struct.unpack(">H", d[i:i + 2])[0]
-                if n == 0 or i + 2 + n > len(d):
-                    return self._reset(resync=True)
-                self._nal(d[i + 2:i + 2 + n])
-                i += 2 + n
-        elif t == 28 and len(d) >= 2:        # FU-A
-            s, e, ft = d[1] >> 7, (d[1] >> 6) & 1, d[1] & 0x1F
-            if s:
-                self.fu = True
-                self._nal(bytes([(d[0] & 0xE0) | ft]) + d[2:])
-            elif self.fu:
-                self.au += d[2:]
-            else:
-                return self._reset(resync=True)   # continuation without a start
-            if e:
-                self.fu = False
-        else:
-            return self._reset(resync=True)       # unsupported or truncated packetization
+        try:
+            if self._payload(d) is False:
+                return self._reset(resync=True)   # unsupported, truncated or out-of-place packetization
+        except self.Oversize:
+            self.oversize += 1
+            self.skip = not m
+            return self._reset(resync=True)
         if not m:
             return None
         au, cap, idr = bytes(self.au), self.cap, self.has_idr
@@ -757,10 +767,42 @@ class H264Depacketizer:
             au = self.sps_pps + au           # parameter sets from the SDP in front of the first unit
         return au, cap
 
+    def _payload(self, d):
+        """One RTP payload into the unit. False when it cannot be part of one."""
+        t = d[0] & 0x1F
+        if 1 <= t <= 23:
+            self.fu = False
+            self._nal(d)
+        elif t == 24:                        # STAP-A
+            self.fu = False
+            i = 1
+            while i < len(d):
+                if i + 2 > len(d):
+                    return False
+                n = struct.unpack(">H", d[i:i + 2])[0]
+                if n == 0 or i + 2 + n > len(d):
+                    return False
+                self._nal(d[i + 2:i + 2 + n])
+                i += 2 + n
+        elif t == 28 and len(d) >= 2:        # FU-A
+            s, e, ft = d[1] >> 7, (d[1] >> 6) & 1, d[1] & 0x1F
+            if s:
+                self.fu = True
+                self._nal(bytes([(d[0] & 0xE0) | ft]) + d[2:])
+            elif self.fu:
+                self._append(d[2:])
+            else:
+                return False                 # continuation without a start
+            if e:
+                self.fu = False
+        else:
+            return False
+        return True
+
     def _nal(self, nal):
         if nal and nal[0] & 0x1F == 5:
-            self.has_idr = True
-        self.au += START + nal
+            self.has_idr = True   # before the size check: from the first IDR slice on, the whole unit is counted with its prefix
+        self._append(START + nal)
 
 
 def utc_ms(s):
@@ -789,8 +831,9 @@ def _f(v, default):
 
 
 def parse_metadata(doc):
-    """Every tt:Frame in a metadata document → [(source, utc_ms, [(l, t, r, b, cls), …])].
-    Anything malformed is skipped; nothing here can stop the video."""
+    """Every tt:Frame in a metadata document → [(source, utc_ms, [(l, t, r, b, cls), …])], from the first OBJECTS_MAX
+    Object elements of each (counted before any is checked). Anything malformed is skipped; nothing here can stop
+    the video."""
     out = []
     try:
         root = ET.fromstring(doc)
@@ -811,7 +854,7 @@ def parse_metadata(doc):
             if s is not None:
                 sx, sy = _f(s.get("x"), 1.0), _f(s.get("y"), 1.0)
         objs = []
-        for ob in fr.findall(TT + "Object"):   # its own objects only: iter() would also count every nested frame's, N² for N nested frames
+        for ob in islice(fr.iterfind(TT + "Object"), OBJECTS_MAX):   # its own objects only: iter() would also count every nested frame's, N² for N nested frames
             bb = ob.find(f"./{TT}Appearance/{TT}Shape/{TT}BoundingBox")
             if bb is None:
                 continue
@@ -825,6 +868,18 @@ def parse_metadata(doc):
             objs.append((*box, (cls.text or "").strip() if cls is not None else ""))
         out.append((fr.get("Source", ""), utc, objs))
     return out
+
+
+def cap_sources(frames, seen):
+    """The frames whose Source is one of the first SOURCES_MAX values this connection has shown; `seen`, a set, grows.
+    None when there were frames and every one was from an ignored source: that document is not evidence of
+    anything, the camera's document rate included."""
+    out = []
+    for f in frames:
+        if f[0] in seen or len(seen) < SOURCES_MAX:
+            seen.add(f[0])
+            out.append(f)
+    return out if out or not frames else None
 
 
 def burn(frame, w, h, box, boxes):
@@ -1148,8 +1203,10 @@ class RtspStream(Stream):
                 ctx = av.CodecContext.create("h264", "r")
                 ctx.flags |= av.codec.context.Flags.low_delay
                 ctx.thread_type = "SLICE"
-                depack = H264Depacketizer(sps_pps)
+                au_max = w * h * 3 // 2
+                depack = H264Depacketizer(sps_pps, au_max)
                 meta = bytearray()
+                sources = set()
                 mode = self.want.v[0]
                 boxes = Boxes(mode)
                 hold = deque()                      # aligned: (rgb bytearray, cap, arrival_mono)
@@ -1198,19 +1255,20 @@ class RtspStream(Stream):
                                     doc = bytes(meta)
                                     meta.clear()               # before parsing, so a document that raises cannot stay at the front of the buffer
                                     try:
-                                        frames_ = parse_metadata(doc)
+                                        frames_ = cap_sources(parse_metadata(doc), sources)
                                     finally:
                                         del doc                # up to META_MAX: not kept alive through a metadata silence
-                                    boxes.add(frames_, now)   # fed in every mode, so a flip to live or aligned has boxes at once
-                                    if boxes_ok:
-                                        self.pub.watch_feed(self, frames_, now)   # boxes_ok false = coordinates unusable
+                                    if frames_ is not None:
+                                        boxes.add(frames_, now)   # fed in every mode, so a flip to live or aligned has boxes at once
+                                        if boxes_ok:
+                                            self.pub.watch_feed(self, frames_, now)   # boxes_ok false = coordinates unusable
                             else:
                                 r = None               # RTCP
                         except (ValueError, struct.error, IndexError):
                             bad += 1                   # one malformed packet: drop it, keep the stream
                             r = None
                             if ch == vch:
-                                depack = H264Depacketizer(sps_pps)
+                                depack.drop()
                         if r is not None:
                             au, cap = r
                             boxes.frame_seen(cap, now)
@@ -1252,7 +1310,7 @@ class RtspStream(Stream):
                         publish(rgb, cap)       # Publisher drops what the terminal has not read
                     limit = STALL_S if live else CONNECT_S
                     if now - last > limit:
-                        errors.append(f"no frame for {limit:.0f}s")
+                        errors.append(f"no frame for {limit:.0f}s" + (f"; {depack.oversize} access units over {au_max} bytes dropped" if depack.oversize else ""))
                         break
                     rtsp.keepalive(url)
                     if live and (now >= stats_at or self.stats_due):
